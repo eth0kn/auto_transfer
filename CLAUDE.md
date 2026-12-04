@@ -641,7 +641,49 @@ Kalau MANDATE baru di backend ternyata broken:
 
 ---
 
-## 14. Kontak & Kepemilikan
+## 🔴 14. MANDATE — Post-Implementation Flow (WAJIB)
+
+Lahir dari permintaan user 2026-12-04 — streamline flow setelah implementasi apapun. User operate production dari VPS saja, tidak run local dev-mode. Rules untuk avoid overhead local test tanpa coverage additional, sambil preserve safety.
+
+### Rules
+
+1. **Track A code-verify by Claude WAJIB.** Setiap implementasi selesai, Claude WAJIB:
+   - `node --check` syntax verify affected file
+   - Grep marker patch landed (pastikan Edit tool apply success — bukan silent fail)
+   - Static trace end-to-end affected code (verify no broken reference, consistent data shape, null-safety edge case)
+   - Kalau DB touch → verify query shape vs schema (column exists, type match)
+   - Kalau client-side touch → verify function reference + CSS class reference valid
+
+2. **Skip user local dev-mode test.** Jangan ask user `npm run dev` + curl / browser-test di local. User operate dari VPS prod only — local test overhead tanpa coverage additional.
+
+3. **Flow: implement → Track A → commit → push → deploy VPS → user feature test di prod.** Zero gating step dari local user-side. Rollback cepat kalau feature test gagal di prod.
+
+4. **Rollback path WAJIB clear sebelum push.** Setiap push WAJIB diikuti rollback plan di commit message atau report: minimal `git revert <sha>` + `pm2 reload`. Kalau touch migration → rollback SQL dokumentasi (§12 R4).
+
+5. **User feature test = PRODUCTION feature test.** Setelah deploy berhasil, Claude WAJIB kasih user eksplisit skenario test prod (minimal 1-3 scenario happy-path + 1 edge-case per fitur). Jangan passive "silahkan check" — guide specific step: `buka dashboard URL X`, `klik Y`, `verify Z shown`, `cek W di DB`.
+
+6. **Override §11 R4.** Rule ini override §11 R4 (dev-mode smoke WAJIB sebelum VPS deploy). Trade-off: faster iteration, prod exposure lebih tinggi — accepted risk by operator.
+
+### Exceptions (R2 + R6 override does NOT apply)
+
+- **Migration/schema change** — tetap pakai §12 MANDATE DB Migration Safety: dev DB apply dulu + `DESCRIBE` + row count verify SEBELUM VPS apply. Migration risk tinggi, dev DB verify WAJIB.
+- **Breaking API change cross-clientapp** — tetap §10 R2 blue-green deployment. Tidak jump langsung ke prod kalau impact 3 clientapp simultaneous (brimo+mybca+seabank consume shared endpoint shape).
+- **New env variable** — §11 R1 env.example sync + VPS `.env` review sebelum `pm2 reload` tetap WAJIB (kalau missing → feature silent disable atau startup crash).
+
+### Mitigates
+
+| Rule | Captures |
+|------|----------|
+| 1 Track A code-verify | Silent Edit fail, broken reference, syntax error ke prod |
+| 2 Skip local dev-mode | Overhead berulang tanpa coverage additional |
+| 3 Flow sequence clear | Ambiguity kapan user test, blocking state |
+| 4 Rollback plan ready | Reactive scramble kalau prod regression |
+| 5 Guided prod test | User passive-pass "OK" tanpa benar-benar verify, regresi terselip |
+| 6 Override §11 R4 explicit | Governance tension silent, contradictory rules |
+
+---
+
+## 15. Kontak & Kepemilikan
 
 - **Owner:** KN (`mknizar10@gmail.com`)
 - **Repo:** local git di `C:\Users\KN\Documents\mygit\auto_transfer`

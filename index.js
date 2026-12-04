@@ -133,6 +133,37 @@ function emitToBot(app_source, alias, event, payload) {
     return true;
 }
 
+// WIB (Asia/Jakarta, UTC+7) day boundary helper. Node TZ sudah Asia/Jakarta per
+// ecosystem.config.js TZ env, tapi MySQL session TZ ambiguous (default local/UTC
+// tergantung OS). Approach: compute WIB-today midnight manually → convert ke
+// UTC datetime string → pass eksplisit ke MySQL. Bypass CURDATE()/NOW() yang
+// sensitive ke session TZ.
+// dayOffset: 0 = today WIB, -1 = yesterday WIB, dst.
+// Return: { start: 'YYYY-MM-DD HH:mm:ss' (UTC), end: 'YYYY-MM-DD HH:mm:ss' (UTC) }
+const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
+function wibDayRangeUtc(dayOffset = 0) {
+    const now = Date.now();
+    const wibTodayMidnightUtcMs = Math.floor((now + WIB_OFFSET_MS) / 86400000) * 86400000 - WIB_OFFSET_MS;
+    const startUtcMs = wibTodayMidnightUtcMs + dayOffset * 86400000;
+    const endUtcMs = startUtcMs + 86400000;
+    const fmt = (ms) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+    return { start: fmt(startUtcMs), end: fmt(endUtcMs) };
+}
+
+// Parse 'YYYY-MM-DD' (WIB date, dari <input type="date">) → UTC range datetime
+// strings ready for MySQL. Treat input as WIB date (dari dashboard filter picker).
+function wibDateToUtcRange(dateStr) {
+    // dateStr: '2026-12-04' (WIB)
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr || '');
+    if (!m) return null;
+    const y = parseInt(m[1]), mo = parseInt(m[2]) - 1, d = parseInt(m[3]);
+    // WIB midnight → UTC: construct Date.UTC + subtract offset
+    const startUtcMs = Date.UTC(y, mo, d, 0, 0, 0) - WIB_OFFSET_MS;
+    const endUtcMs = startUtcMs + 86400000;
+    const fmt = (ms) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+    return { start: fmt(startUtcMs), end: fmt(endUtcMs) };
+}
+
 // ==========================================================
 // SERIAL DISPATCHER PER-ALIAS
 // ==========================================================
@@ -844,16 +875,38 @@ app.post('/update-decision', requireAuth, async (req, res) => {
 // DASHBOARD API ENDPOINTS
 // ==========================================================
 
-// GET /api/history — filter: app, status, search, days, limit
+// GET /api/history — filter: app, status, search, from, to, days (legacy), limit, offset
+// v4.6.0: added `from`+`to` (WIB date YYYY-MM-DD) + `offset` pagination.
+// `days` still accepted sebagai fallback (rolling window) untuk backward compat.
+// `from`/`to` priority tinggi: kalau kedua di-set, overrides `days`.
 app.get('/api/history', requireAuth, async (req, res) => {
     const appFilter = (req.query.app || 'all').toLowerCase();
     const statusFilter = (req.query.status || 'all').toUpperCase();
+    const callbackFilter = (req.query.callback_status || 'all').toUpperCase();
     const search = req.query.search || '';
     const limit = Math.min(parseInt(req.query.limit) || 100, 500);
+    const offset = Math.max(parseInt(req.query.offset) || 0, 0);
+    const from = req.query.from;  // WIB date 'YYYY-MM-DD' atau null
+    const to = req.query.to;      // WIB date 'YYYY-MM-DD' atau null
     const days = Math.min(Math.max(parseInt(req.query.days) || 7, 1), 90);
 
     const args = [];
-    let where = `WHERE r.status IN ('SUCCESS','FAILED') AND r.updated_at >= (NOW() - INTERVAL ${days} DAY)`;
+    let where = `WHERE r.status IN ('SUCCESS','FAILED')`;
+
+    // Date range: priority to from/to (WIB), fallback to days rolling
+    if (from && to) {
+        const startRange = wibDateToUtcRange(from);
+        const endRange = wibDateToUtcRange(to);
+        if (startRange && endRange) {
+            where += ' AND r.updated_at >= ? AND r.updated_at < ?';
+            args.push(startRange.start, endRange.end);
+        } else {
+            where += ` AND r.updated_at >= (NOW() - INTERVAL ${days} DAY)`;
+        }
+    } else {
+        where += ` AND r.updated_at >= (NOW() - INTERVAL ${days} DAY)`;
+    }
+
     if (appFilter !== 'all' && APP_SOURCES.includes(appFilter)) {
         where += ' AND r.app_source = ?';
         args.push(appFilter);
@@ -861,6 +914,10 @@ app.get('/api/history', requireAuth, async (req, res) => {
     if (['SUCCESS', 'FAILED'].includes(statusFilter)) {
         where += ' AND r.status = ?';
         args.push(statusFilter);
+    }
+    if (['NONE', 'PENDING', 'DELIVERED', 'DEAD'].includes(callbackFilter)) {
+        where += ' AND r.callback_status = ?';
+        args.push(callbackFilter);
     }
     if (search) {
         where += ' AND (r.id LIKE ? OR r.ref_number LIKE ? OR r.dest LIKE ? OR v.target_name_extracted LIKE ?)';
@@ -871,15 +928,25 @@ app.get('/api/history', requireAuth, async (req, res) => {
     try {
         const [rows] = await pool.execute(
             `SELECT r.id, r.app_source, r.bot_alias, r.bank_type, r.dest, r.amount, r.status, r.ref_number, r.message, r.updated_at,
+                    r.callback_url, r.callback_status, r.callback_attempts, r.callback_last_error,
+                    r.callback_delivered_at, r.callback_last_attempt_at,
                     v.target_name_extracted, v.bank_name
              FROM transfer_request r
              LEFT JOIN transfer_validations v ON r.id = v.task_id
              ${where}
              ORDER BY r.updated_at DESC
-             LIMIT ${limit}`,
+             LIMIT ${limit} OFFSET ${offset}`,
             args
         );
-        res.json(rows);
+        // Also return total count untuk pagination UI (separate query, same filters minus LIMIT/OFFSET)
+        const [[{ total }]] = await pool.execute(
+            `SELECT COUNT(*) AS total
+             FROM transfer_request r
+             LEFT JOIN transfer_validations v ON r.id = v.task_id
+             ${where}`,
+            args
+        );
+        res.json({ rows, total: Number(total), limit, offset });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -963,36 +1030,55 @@ app.get('/api/queue', requireAuth, async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// GET /api/stats — today stats
+// GET /api/stats — stats untuk periode (default: today WIB).
+// Optional query `date=YYYY-MM-DD` (WIB) untuk stats di tanggal lain.
+// v4.6.0: WIB boundary via wibDayRangeUtc helper (bypass CURDATE() yang
+// sensitive ke MySQL session TZ — fix rollover 07:00 WIB bug).
 app.get('/api/stats', requireAuth, async (req, res) => {
     try {
+        // Resolve period range (UTC datetimes)
+        let range;
+        if (req.query.date) {
+            const r = wibDateToUtcRange(req.query.date);
+            if (!r) return res.status(400).json({ error: 'invalid date param, expected YYYY-MM-DD' });
+            range = r;
+        } else {
+            range = wibDayRangeUtc(0);  // today WIB
+        }
+        const whereRange = 'created_at >= ? AND created_at < ?';
+        const rangeArgs = [range.start, range.end];
+
         const [totalRows] = await pool.execute(
-            `SELECT COUNT(*) c FROM transfer_request WHERE DATE(created_at)=CURDATE()`
+            `SELECT COUNT(*) c FROM transfer_request WHERE ${whereRange}`,
+            rangeArgs
         );
         const [sumRows] = await pool.execute(
-            `SELECT COALESCE(SUM(amount),0) s FROM transfer_request WHERE DATE(created_at)=CURDATE() AND status='SUCCESS'`
+            `SELECT COALESCE(SUM(amount),0) s FROM transfer_request WHERE ${whereRange} AND status='SUCCESS'`,
+            rangeArgs
         );
         const [statusRows] = await pool.execute(
-            `SELECT status, COUNT(*) c FROM transfer_request WHERE DATE(created_at)=CURDATE() GROUP BY status`
+            `SELECT status, COUNT(*) c FROM transfer_request WHERE ${whereRange} GROUP BY status`,
+            rangeArgs
         );
         const [avgRows] = await pool.execute(
             `SELECT AVG(TIMESTAMPDIFF(SECOND, created_at, updated_at)) avg_sec
-             FROM transfer_request WHERE DATE(created_at)=CURDATE() AND status='SUCCESS'`
+             FROM transfer_request WHERE ${whereRange} AND status='SUCCESS'`,
+            rangeArgs
         );
 
         const by_bank = {};
         for (const src of APP_SOURCES) {
             const [c] = await pool.execute(
-                `SELECT COUNT(*) c FROM transfer_request WHERE DATE(created_at)=CURDATE() AND app_source=?`,
-                [src]
+                `SELECT COUNT(*) c FROM transfer_request WHERE ${whereRange} AND app_source=?`,
+                [...rangeArgs, src]
             );
             const [s] = await pool.execute(
-                `SELECT COALESCE(SUM(amount),0) s FROM transfer_request WHERE DATE(created_at)=CURDATE() AND app_source=? AND status='SUCCESS'`,
-                [src]
+                `SELECT COALESCE(SUM(amount),0) s FROM transfer_request WHERE ${whereRange} AND app_source=? AND status='SUCCESS'`,
+                [...rangeArgs, src]
             );
             const [ss] = await pool.execute(
-                `SELECT status, COUNT(*) c FROM transfer_request WHERE DATE(created_at)=CURDATE() AND app_source=? GROUP BY status`,
-                [src]
+                `SELECT status, COUNT(*) c FROM transfer_request WHERE ${whereRange} AND app_source=? GROUP BY status`,
+                [...rangeArgs, src]
             );
             const succ = Number(ss.find(r => r.status === 'SUCCESS')?.c || 0);
             const fail = Number(ss.find(r => r.status === 'FAILED')?.c || 0);
@@ -1017,7 +1103,9 @@ app.get('/api/stats', requireAuth, async (req, res) => {
             failed_count: failedCount,
             success_rate: totalDone > 0 ? +(successCount / totalDone).toFixed(4) : null,
             avg_processing_sec: avgRows[0].avg_sec ? Math.round(Number(avgRows[0].avg_sec)) : null,
-            by_bank
+            by_bank,
+            range_wib: req.query.date || new Date(Date.now() + WIB_OFFSET_MS).toISOString().slice(0, 10),
+            range_utc: { start: range.start, end: range.end }
         });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -2812,6 +2900,14 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='%2394a5be'><path d='M5.23 7.21a.75.75 0 011.06.02L10 11.06l3.71-3.83a.75.75 0 011.08 1.04l-4.25 4.4a.75.75 0 01-1.08 0l-4.25-4.4a.75.75 0 01.02-1.06z'/></svg>");
     background-repeat: no-repeat; background-position: right 6px center; background-size: 18px;
   }
+  .pill {
+    background: var(--bg-elev); border: 1px solid var(--border); color: var(--fg);
+    padding: 6px 12px; border-radius: 999px;
+    font-family: inherit; font-size: 12px; cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .pill:hover:not(:disabled) { background: var(--bg-input); border-color: var(--accent, var(--brimo)); }
+  .pill:disabled { opacity: 0.4; cursor: not-allowed; }
   .history-table-wrap { overflow-x: auto; }
   table.history { width: 100%; border-collapse: collapse; font-size: 13px; }
   table.history th, table.history td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--border); }
@@ -3004,12 +3100,33 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
           <option value="SUCCESS">Success</option>
           <option value="FAILED">Failed</option>
         </select>
+        <select class="filter-select" id="filter-callback" onchange="onFilterChange()">
+          <option value="all">Semua callback</option>
+          <option value="NONE">No callback</option>
+          <option value="PENDING">Pending</option>
+          <option value="DELIVERED">Delivered</option>
+          <option value="DEAD">Dead</option>
+        </select>
         <select class="filter-select" id="filter-days" onchange="onFilterChange()">
-          <option value="1">Hari ini</option>
+          <option value="1">Rolling 24 jam</option>
           <option value="7" selected>7 hari terakhir</option>
           <option value="30">30 hari terakhir</option>
           <option value="90">90 hari terakhir</option>
+          <option value="custom">Custom range</option>
         </select>
+      </div>
+      <div class="filter-bar" id="date-range-bar" style="margin-top:-8px; flex-wrap:wrap; gap:8px;">
+        <button class="pill" type="button" onclick="applyPreset('today')">Hari ini</button>
+        <button class="pill" type="button" onclick="applyPreset('yesterday')">Kemarin</button>
+        <button class="pill" type="button" onclick="applyPreset('7d')">7 hari</button>
+        <button class="pill" type="button" onclick="applyPreset('30d')">30 hari</button>
+        <label style="display:flex;align-items:center;gap:6px;color:var(--fg-subtle);font-size:12px;">
+          Dari <input type="date" id="filter-from" onchange="onDateRangeChange()" class="filter-select" style="padding:4px 8px;">
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;color:var(--fg-subtle);font-size:12px;">
+          Sampai <input type="date" id="filter-to" onchange="onDateRangeChange()" class="filter-select" style="padding:4px 8px;">
+        </label>
+        <button class="pill" type="button" onclick="clearDateRange()" style="margin-left:auto;">Reset range</button>
       </div>
       <div class="history-table-wrap">
         <table class="history">
@@ -3024,12 +3141,21 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
               <th>Nominal</th>
               <th>Status</th>
               <th>Ref Number</th>
+              <th>Callback</th>
+              <th>Aksi</th>
             </tr>
           </thead>
           <tbody id="history-tbody">
-            <tr><td colspan="9" style="text-align:center; padding: 24px; color: var(--fg-subtle);">Memuat…</td></tr>
+            <tr><td colspan="11" style="text-align:center; padding: 24px; color: var(--fg-subtle);">Memuat…</td></tr>
           </tbody>
         </table>
+      </div>
+      <div class="pagination-bar" id="pagination-bar" style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:12px;padding:8px 4px;color:var(--fg-subtle);font-size:12px;">
+        <span id="pagination-info">—</span>
+        <div style="display:flex;gap:8px;">
+          <button class="pill" type="button" id="btn-prev-page" onclick="changePage(-1)" disabled>‹ Prev</button>
+          <button class="pill" type="button" id="btn-next-page" onclick="changePage(1)" disabled>Next ›</button>
+        </div>
       </div>
     </section>
   </main>
@@ -3341,45 +3467,165 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     }
   }
 
+  // ------- History pagination state (v4.6.0) -------
+  const HISTORY_PAGE_SIZE = 100;
+  let historyOffset = 0;
+  let historyTotal = 0;
+  let historyRowsCache = [];  // cache current page rows untuk JSON copy lookup
+
+  // ------- Date-range helpers (v4.6.0) -------
+  function todayWibIso() {
+    const now = new Date();
+    const wibMs = now.getTime() + (7 * 60 - now.getTimezoneOffset()) * 60000;
+    return new Date(wibMs).toISOString().slice(0, 10);
+  }
+  function applyPreset(preset) {
+    const today = todayWibIso();
+    const from = el('filter-from');
+    const to = el('filter-to');
+    const daysSel = el('filter-days');
+    if (preset === 'today') {
+      from.value = today; to.value = today; daysSel.value = 'custom';
+    } else if (preset === 'yesterday') {
+      const d = new Date(today); d.setDate(d.getDate() - 1);
+      const y = d.toISOString().slice(0, 10);
+      from.value = y; to.value = y; daysSel.value = 'custom';
+    } else if (preset === '7d') {
+      const d = new Date(today); d.setDate(d.getDate() - 6);
+      from.value = d.toISOString().slice(0, 10); to.value = today; daysSel.value = 'custom';
+    } else if (preset === '30d') {
+      const d = new Date(today); d.setDate(d.getDate() - 29);
+      from.value = d.toISOString().slice(0, 10); to.value = today; daysSel.value = 'custom';
+    }
+    historyOffset = 0;
+    loadHistory();
+  }
+  function clearDateRange() {
+    el('filter-from').value = '';
+    el('filter-to').value = '';
+    el('filter-days').value = '7';
+    historyOffset = 0;
+    loadHistory();
+  }
+  function onDateRangeChange() {
+    el('filter-days').value = 'custom';
+    historyOffset = 0;
+    loadHistory();
+  }
+
+  // ------- Callback chip renderer (v4.6.0) -------
+  function callbackCell(r) {
+    const st = r.callback_status || 'NONE';
+    if (st === 'NONE') return '<span style="color:var(--fg-subtle);">—</span>';
+    const label = { PENDING: 'Pending', DELIVERED: 'Delivered', DEAD: 'Dead' }[st] || st;
+    const clsMap = { PENDING: 'PENDING', DELIVERED: 'SUCCESS', DEAD: 'FAILED' };
+    const cls = clsMap[st] || 'PENDING';
+    const attempts = r.callback_attempts != null ? \`\${r.callback_attempts}×\` : '';
+    const tooltip = st === 'DEAD' && r.callback_last_error
+      ? \`title="\${escapeHtml(r.callback_last_error)}"\` : '';
+    const timeHint = st === 'DELIVERED' && r.callback_delivered_at
+      ? \`<span style="color:var(--fg-subtle);font-size:11px;">\${formatDateTime(r.callback_delivered_at)}</span>\` : '';
+    return \`<div style="display:flex;flex-direction:column;gap:2px;">
+      <span class="status-chip \${cls}" \${tooltip}>\${label} \${attempts}</span>
+      \${timeHint}
+    </div>\`;
+  }
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  }
+
+  // ------- JSON copy for client forward (v4.6.0) -------
+  async function copyRowJson(taskId) {
+    const r = historyRowsCache.find(x => x.id === taskId);
+    if (!r) { showToast('warn', 'Row tidak ditemukan di cache'); return; }
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(r, null, 2));
+      showToast('success', \`JSON \${taskId} ter-copy ke clipboard\`);
+    } catch (e) {
+      showToast('danger', 'Clipboard API gagal: ' + e.message);
+    }
+  }
+
   // ------- Load history -------
   async function loadHistory() {
     try {
       const app = currentTab === 'all' ? 'all' : currentTab;
       const status = el('filter-status').value;
-      const days = el('filter-days').value;
+      const callback_status = el('filter-callback')?.value || 'all';
+      const daysVal = el('filter-days').value;
       const search = el('search-input').value.trim();
-      const params = new URLSearchParams({ app, status, days, limit: '100' });
+      const from = el('filter-from').value;
+      const to = el('filter-to').value;
+      const params = new URLSearchParams({
+        app, status, callback_status,
+        limit: String(HISTORY_PAGE_SIZE),
+        offset: String(historyOffset),
+      });
+      // Priority: explicit from/to → send as range; else days rolling
+      if (from && to) {
+        params.set('from', from);
+        params.set('to', to);
+      } else if (daysVal !== 'custom') {
+        params.set('days', daysVal);
+      }
       if (search) params.set('search', search);
       const res = await fetch('/api/history?' + params.toString());
-      const rows = await res.json();
+      const payload = await res.json();
+      const rows = Array.isArray(payload) ? payload : (payload.rows || []);
+      historyTotal = Array.isArray(payload) ? rows.length : Number(payload.total || 0);
+      historyRowsCache = rows;
       const tbody = el('history-tbody');
       if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="9" style="text-align:center; padding: 24px; color: var(--fg-subtle);">Tidak ada data untuk filter ini</td></tr>';
-        return;
+        tbody.innerHTML = '<tr><td colspan="11" style="text-align:center; padding: 24px; color: var(--fg-subtle);">Tidak ada data untuk filter ini</td></tr>';
+      } else {
+        tbody.innerHTML = rows.map(r => \`
+          <tr>
+            <td class="col-time">\${formatDateTime(r.updated_at)}</td>
+            <td class="col-tx">\${r.id}</td>
+            <td>\${bankPill(r.app_source)}</td>
+            <td>\${r.bot_alias || '—'}</td>
+            <td>\${r.target_name_extracted || r.dest || '—'} <span class="mono num-tab" style="color: var(--fg-subtle); font-size: 11px;">· \${r.dest || '—'}</span></td>
+            <td>\${r.bank_name || (r.bank_type ? r.bank_type.toUpperCase() : '—')}</td>
+            <td class="col-amount">\${formatRupiah(r.amount)}</td>
+            <td>
+              <div class="status-cell">
+                <span class="status-chip \${r.status}">\${r.status}</span>
+                \${displayMessage(r.status, r.message)}
+              </div>
+            </td>
+            <td class="col-ref">\${r.ref_number || '—'}</td>
+            <td>\${callbackCell(r)}</td>
+            <td>
+              <button class="pill" type="button" onclick="copyRowJson('\${r.id}')" title="Copy JSON untuk forward ke client" style="padding:4px 8px;font-size:11px;">Copy JSON</button>
+            </td>
+          </tr>
+        \`).join('');
       }
-      tbody.innerHTML = rows.map(r => \`
-        <tr>
-          <td class="col-time">\${formatDateTime(r.updated_at)}</td>
-          <td class="col-tx">\${r.id}</td>
-          <td>\${bankPill(r.app_source)}</td>
-          <td>\${r.bot_alias || '—'}</td>
-          <td>\${r.target_name_extracted || r.dest || '—'} <span class="mono num-tab" style="color: var(--fg-subtle); font-size: 11px;">· \${r.dest || '—'}</span></td>
-          <td>\${r.bank_name || (r.bank_type ? r.bank_type.toUpperCase() : '—')}</td>
-          <td class="col-amount">\${formatRupiah(r.amount)}</td>
-          <td>
-            <div class="status-cell">
-              <span class="status-chip \${r.status}">\${r.status}</span>
-              \${displayMessage(r.status, r.message)}
-            </div>
-          </td>
-          <td class="col-ref">\${r.ref_number || '—'}</td>
-        </tr>
-      \`).join('');
+      // Pagination UI
+      const info = el('pagination-info');
+      const prev = el('btn-prev-page');
+      const next = el('btn-next-page');
+      if (info && prev && next) {
+        const start = rows.length ? historyOffset + 1 : 0;
+        const end = historyOffset + rows.length;
+        info.textContent = \`Menampilkan \${start}–\${end} dari \${historyTotal}\`;
+        prev.disabled = historyOffset <= 0;
+        next.disabled = end >= historyTotal;
+      }
     } catch (e) { console.error('loadHistory', e); }
+  }
+
+  function changePage(delta) {
+    const nextOffset = historyOffset + delta * HISTORY_PAGE_SIZE;
+    if (nextOffset < 0) return;
+    if (nextOffset >= historyTotal) return;
+    historyOffset = nextOffset;
+    loadHistory();
   }
 
   let historyDebounce;
   function onFilterChange() {
+    historyOffset = 0;  // reset to first page on filter change
     clearTimeout(historyDebounce);
     historyDebounce = setTimeout(loadHistory, 200);
   }
