@@ -2898,9 +2898,9 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
   .queue-row[data-status="PROCESSING"] .queue-status-bar { background: var(--info); animation: pulse-slow 1.5s ease-in-out infinite; }
   @keyframes pulse-slow { 50% { opacity: 0.5; } }
   .queue-id { font-family: 'JetBrains Mono', monospace; font-size: 12px; color: var(--fg-muted); font-weight: 600; }
-  .queue-detail { display: flex; flex-direction: column; line-height: 1.35; overflow: hidden; }
-  .queue-detail .primary { font-weight: 600; }
-  .queue-detail .secondary { font-size: 11px; color: var(--fg-subtle); font-family: 'JetBrains Mono', monospace; }
+  .queue-detail { display: flex; flex-direction: column; line-height: 1.35; overflow: hidden; min-width: 0; }
+  .queue-detail .primary { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .queue-detail .secondary { font-size: 11px; color: var(--fg-subtle); font-family: 'JetBrains Mono', monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .queue-amount { font-weight: 700; font-variant-numeric: tabular-nums; }
   .empty { padding: 40px 20px; text-align: center; color: var(--fg-subtle); font-size: 13px; }
   .empty .emoji { font-size: 28px; opacity: 0.5; display: block; margin-bottom: 10px; }
@@ -2918,6 +2918,7 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     display: inline-flex; align-items: center; gap: 4px;
     padding: 3px 9px; border-radius: var(--radius-pill);
     font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+    white-space: nowrap; flex-shrink: 0;
   }
   .status-chip.PENDING { color: var(--pending); background: var(--pending-bg); }
   .status-chip.PROCESSING { color: var(--info); background: color-mix(in oklab, var(--info) 15%, transparent); }
@@ -3049,7 +3050,10 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
       border-right: none; border-bottom: 1px solid var(--border);
     }
     .stats-grid { grid-template-columns: repeat(2, 1fr); }
-    .queue-row { grid-template-columns: 6px 1fr auto 32px; gap: 8px; }
+    /* v4.8.1: 5 tracks (status-bar + detail + amount + chip + delete) matching 5 visible children
+       setelah queue-id + bank-badge hidden. Pre-v4.8.1 bug: 4 tracks → chip collide dengan
+       32px delete track → "PROCESSING" text terpotong (§15 R3 incident). */
+    .queue-row { grid-template-columns: 6px 1fr auto auto 32px; gap: 8px; }
     .queue-row .queue-id, .queue-row .bank-badge { display: none; }
   }
   @media (max-width: 500px) {

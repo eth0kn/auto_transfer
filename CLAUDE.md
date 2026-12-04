@@ -494,7 +494,10 @@ Sesi 1-Claude yang handle `auto_transfer` backend + 3 clientapp punya dampak bur
 
 1. **Session Scope Declaration (WAJIB di turn pertama).** User state scope sesi dalam 1 kalimat. Contoh: `sesi: auto_transfer-only`, `sesi: backend + 3 clientapp`, `sesi: callback cross-cut`, `sesi: TG bot only`, `sesi: investigasi only, no code`. Kalau user tidak declare → Claude WAJIB tanya sebelum action besar.
 
-2. **Fork-First for Scanning (WAJIB).** Scanning yang baca >2 file di 1 project ATAU cross-project ATAU research/survey question → WAJIB pakai `Agent subagent_type: fork`. Rationale: raw file content tetap di fork, cuma insights balik ke parent, hemat context 10× atau lebih. Inline Read OK hanya kalau baca 1-2 file spesifik di 1 project.
+2. **Subagent for Scanning (WAJIB).** Scanning yang baca >2 file di 1 project ATAU cross-project ATAU research/survey question → WAJIB pakai subagent, BUKAN inline Read. Pilih tipe:
+   - **`Explore` (preferred untuk codebase scanning)**: read-only agent (Glob/Grep/Read/WebFetch/WebSearch only). Default untuk file lookup, symbol search, "where is X defined", audit per-section, CSS/HTML inspection. Lebih ringan + cepat + context-efficient.
+   - **`Agent subagent_type: fork`**: untuk complex research questions requiring full parent context, cross-project synthesis, atau when tools other than read-only needed.
+   Rationale: raw file content stays di subagent, insights balik ke parent, hemat context 10× atau lebih. Inline Read OK HANYA kalau baca 1-2 file spesifik di 1 project untuk konfirmasi anchor edit.
 
 3. **Progressive Apply + Commit-Per-Repo (WAJIB untuk cross-repo).** Fix yang touch backend + clientapp WAJIB di-apply + commit per repo sequential, bukan batch. Flow: apply backend → verify (syntax + dev-mode smoke) → commit backend → baru lanjut clientapp → ulang. Rationale: failure di clientapp tidak polusi backend state yang sudah OK + commit history rapih per repo + release independen per repo tetap bisa.
 
@@ -683,7 +686,50 @@ Lahir dari permintaan user 2026-12-04 — streamline flow setelah implementasi a
 
 ---
 
-## 15. Kontak & Kepemilikan
+## 🔴 15. MANDATE — UI Mobile Responsive Consistency (WAJIB)
+
+Lahir dari permintaan user 2026-12-04 setelah A2 shipping — queue row status text terpotong di mobile view meski A1 sudah include mobile responsive fix. Rules untuk prevent regresi di tiap UI-affecting change.
+
+### Rules
+
+1. **Setiap UI-affecting change WAJIB verified mobile responsive.** Setiap tambah/ubah HTML markup, CSS, atau client JS yang render ke dashboard WAJIB di-verify di 3 breakpoint minimum:
+   - **375px** (iPhone SE / Pixel kecil — target utama operator mobile)
+   - **393px** (Pixel 5 / Android medium)
+   - **500-900px** (tablet landscape atau desktop sempit)
+
+   Verifikasi minimum: zero horizontal scroll pada body, text tidak truncated, touch targets tetap ≥40px, grid tidak crush.
+
+2. **Standard breakpoints established** — pakai existing @media blocks di `index.js`:
+   - `@media (max-width: 900px)` — tablet + narrow laptop (sidebar collapse strip, stats 2×2)
+   - `@media (max-width: 500px)` — phone standard (inputs 16px prevent iOS zoom, single column adjustments)
+   - `@media (max-width: 380px)` — phone sempit (stats 1-column, toggle icon-only)
+   - `@media (pointer: coarse)` — touch devices (min-height 40-44px actionable elements)
+
+   Setiap UI baru WAJIB extend blocks ini sesuai kebutuhan, BUKAN create new breakpoint ad-hoc kecuali truly justified.
+
+3. **Text content WAJIB protected dari truncation.** Untuk text status/label yang penting (status chip, action label, metrik key) di mobile:
+   - Jangan `white-space: nowrap` tanpa `overflow-x: auto` pada parent scroll container
+   - Jangan `text-overflow: ellipsis` pada text ≤20 char kecuali eksplisit designed truncation (misal long alias)
+   - Jangan grid column `auto` width tanpa fallback min-content kalau konten dynamic
+   - Status chip pakai `white-space: nowrap` OK tapi parent harus menampung — reserve space via flex-shrink: 0 kalau perlu
+
+4. **Audit triggered by any UI issue report.** Kalau user report visual bug di mobile (truncation, overflow, crush, overlap, dll) → Claude WAJIB fire-up `Explore` subagent untuk scan area terdampak + propose fix dengan ≥2 opsi. Bukan autonomous guess.
+
+5. **Mobile smoke WAJIB di Track B.** User feature test prod (§14 R5) WAJIB include minimum 1 skenario di mobile viewport — DevTools responsive mode atau real HP. Claude kasih eksplisit test step untuk mobile section dari fitur yang di-ship.
+
+### Mitigates
+
+| Rule | Captures |
+|------|----------|
+| 1 Breakpoint verify WAJIB | Silent mobile regression per fitur baru |
+| 2 Standard breakpoints | Ad-hoc breakpoint drift, inconsistent UX |
+| 3 Text protection | Status/label truncated silent (queue row A2 incident) |
+| 4 Audit via Explore | Autonomous guess yang miss root cause |
+| 5 Mobile smoke di Track B | User passive-pass "OK" tanpa benar-benar test HP |
+
+---
+
+## 16. Kontak & Kepemilikan
 
 - **Owner:** KN (`mknizar10@gmail.com`)
 - **Repo:** local git di `C:\Users\KN\Documents\mygit\auto_transfer`
