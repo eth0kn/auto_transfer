@@ -2587,7 +2587,7 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
   .top-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
   .page-title h1 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.015em; text-wrap: balance; }
   .page-title .subtitle { font-size: 12px; color: var(--fg-muted); margin-top: 2px; }
-  .header-actions { display: flex; gap: 8px; align-items: center; }
+  .header-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
   .icon-btn {
     background: var(--bg-elev); border: 1px solid var(--border);
     width: 36px; height: 36px; border-radius: var(--radius-sm);
@@ -2904,10 +2904,16 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     background: var(--bg-elev); border: 1px solid var(--border); color: var(--fg);
     padding: 6px 12px; border-radius: 999px;
     font-family: inherit; font-size: 12px; cursor: pointer;
-    transition: background 0.15s, border-color 0.15s;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
   }
   .pill:hover:not(:disabled) { background: var(--bg-input); border-color: var(--accent, var(--brimo)); }
   .pill:disabled { opacity: 0.4; cursor: not-allowed; }
+  .pill.active {
+    background: var(--accent, var(--brimo));
+    border-color: var(--accent, var(--brimo));
+    color: #fff;
+  }
+  .pill.active:hover { background: var(--accent, var(--brimo)); }
   .history-table-wrap { overflow-x: auto; }
   table.history { width: 100%; border-collapse: collapse; font-size: 13px; }
   table.history th, table.history td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--border); }
@@ -2933,17 +2939,51 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
 
   @media (max-width: 900px) {
     .app { grid-template-columns: 1fr; }
-    .sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
+    .sidebar {
+      position: static; height: auto; max-height: 50vh; overflow-y: auto;
+      border-right: none; border-bottom: 1px solid var(--border);
+    }
     .stats-grid { grid-template-columns: repeat(2, 1fr); }
     .queue-row { grid-template-columns: 6px 1fr auto 32px; gap: 8px; }
     .queue-row .queue-id, .queue-row .bank-badge { display: none; }
   }
   @media (max-width: 500px) {
-    main { padding: 16px; }
+    main { padding: 16px; padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
     .stats-grid { gap: 10px; }
     .stat-card { padding: 12px 14px; }
     .stat-value { font-size: 22px; }
     .val-grid { grid-template-columns: 1fr; padding: 12px; }
+    /* Prevent iOS auto-zoom on input focus — min 16px font */
+    .search-box input, .filter-select,
+    input[type="date"], input[type="text"], input[type="password"] {
+      font-size: 16px;
+    }
+    /* Toggles jadi compact di mobile — tetap tampil tapi narrower */
+    .aa-toggle, .ts-toggle { font-size: 11px; padding: 7px 10px; }
+    /* Queue row ketat di mobile — hide status message panjang, keep chip only */
+    .queue-row .status-message { display: none; }
+    .status-cell { min-width: 0; }
+    /* Pagination info stacks di bawah buttons kalau sempit */
+    .pagination-bar { font-size: 11px; }
+    /* Date range bar — labels wrap jadi dua baris */
+    #date-range-bar label { flex: 1 1 100%; justify-content: space-between; }
+    #date-range-bar input[type="date"] { flex: 1; min-width: 0; }
+  }
+  @media (max-width: 380px) {
+    .stats-grid { grid-template-columns: 1fr; }
+    /* Hide label text only (keep status dot visible) — icon-only toggles di layar super sempit */
+    .header-actions .aa-toggle-text, .header-actions .ts-toggle-text { display: none; }
+  }
+  /* Touch devices: raise min-height actionable elements ke 44px recommended */
+  @media (pointer: coarse) {
+    .pill, .btn.small, .bot-action-btn, .filter-select,
+    input[type="date"] { min-height: 40px; padding-top: 8px; padding-bottom: 8px; }
+    .icon-btn { width: 40px; height: 40px; }
+    .queue-delete { width: 40px; height: 40px; }
+  }
+  /* Nicer tap feedback di iOS — zero-out native blue flash + add subtle overlay */
+  button, .pill, .bot-action-btn, .filter-select, .icon-btn, .tab, .bot-tab {
+    -webkit-tap-highlight-color: transparent;
   }
 </style>
 </head>
@@ -3107,26 +3147,20 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
           <option value="DELIVERED">Delivered</option>
           <option value="DEAD">Dead</option>
         </select>
-        <select class="filter-select" id="filter-days" onchange="onFilterChange()">
-          <option value="1">Rolling 24 jam</option>
-          <option value="7" selected>7 hari terakhir</option>
-          <option value="30">30 hari terakhir</option>
-          <option value="90">90 hari terakhir</option>
-          <option value="custom">Custom range</option>
-        </select>
       </div>
       <div class="filter-bar" id="date-range-bar" style="margin-top:-8px; flex-wrap:wrap; gap:8px;">
-        <button class="pill" type="button" onclick="applyPreset('today')">Hari ini</button>
-        <button class="pill" type="button" onclick="applyPreset('yesterday')">Kemarin</button>
-        <button class="pill" type="button" onclick="applyPreset('7d')">7 hari</button>
-        <button class="pill" type="button" onclick="applyPreset('30d')">30 hari</button>
+        <button class="pill" type="button" onclick="applyPreset('today')" id="preset-today">Hari ini</button>
+        <button class="pill" type="button" onclick="applyPreset('yesterday')" id="preset-yesterday">Kemarin</button>
+        <button class="pill" type="button" onclick="applyPreset('7d')" id="preset-7d">7 hari</button>
+        <button class="pill" type="button" onclick="applyPreset('30d')" id="preset-30d">30 hari</button>
+        <button class="pill" type="button" onclick="applyPreset('90d')" id="preset-90d">90 hari</button>
         <label style="display:flex;align-items:center;gap:6px;color:var(--fg-subtle);font-size:12px;">
           Dari <input type="date" id="filter-from" onchange="onDateRangeChange()" class="filter-select" style="padding:4px 8px;">
         </label>
         <label style="display:flex;align-items:center;gap:6px;color:var(--fg-subtle);font-size:12px;">
           Sampai <input type="date" id="filter-to" onchange="onDateRangeChange()" class="filter-select" style="padding:4px 8px;">
         </label>
-        <button class="pill" type="button" onclick="clearDateRange()" style="margin-left:auto;">Reset range</button>
+        <button class="pill" type="button" onclick="clearDateRange()" style="margin-left:auto;">Reset</button>
       </div>
       <div class="history-table-wrap">
         <table class="history">
@@ -3150,7 +3184,7 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
           </tbody>
         </table>
       </div>
-      <div class="pagination-bar" id="pagination-bar" style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:12px;padding:8px 4px;color:var(--fg-subtle);font-size:12px;">
+      <div class="pagination-bar" id="pagination-bar" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-top:12px;padding:8px 4px;color:var(--fg-subtle);font-size:12px;">
         <span id="pagination-info">—</span>
         <div style="display:flex;gap:8px;">
           <button class="pill" type="button" id="btn-prev-page" onclick="changePage(-1)" disabled>‹ Prev</button>
@@ -3479,38 +3513,56 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     const wibMs = now.getTime() + (7 * 60 - now.getTimezoneOffset()) * 60000;
     return new Date(wibMs).toISOString().slice(0, 10);
   }
+  // activePreset tracks current filter preset ('today'/'yesterday'/'7d'/'30d'/'90d'/null)
+  // Used to highlight active preset button. null = custom range atau default.
+  let activePreset = null;
   function applyPreset(preset) {
     const today = todayWibIso();
     const from = el('filter-from');
     const to = el('filter-to');
-    const daysSel = el('filter-days');
     if (preset === 'today') {
-      from.value = today; to.value = today; daysSel.value = 'custom';
+      from.value = today; to.value = today;
     } else if (preset === 'yesterday') {
       const d = new Date(today); d.setDate(d.getDate() - 1);
       const y = d.toISOString().slice(0, 10);
-      from.value = y; to.value = y; daysSel.value = 'custom';
+      from.value = y; to.value = y;
     } else if (preset === '7d') {
       const d = new Date(today); d.setDate(d.getDate() - 6);
-      from.value = d.toISOString().slice(0, 10); to.value = today; daysSel.value = 'custom';
+      from.value = d.toISOString().slice(0, 10); to.value = today;
     } else if (preset === '30d') {
       const d = new Date(today); d.setDate(d.getDate() - 29);
-      from.value = d.toISOString().slice(0, 10); to.value = today; daysSel.value = 'custom';
+      from.value = d.toISOString().slice(0, 10); to.value = today;
+    } else if (preset === '90d') {
+      const d = new Date(today); d.setDate(d.getDate() - 89);
+      from.value = d.toISOString().slice(0, 10); to.value = today;
     }
+    activePreset = preset;
+    updatePresetHighlight();
     historyOffset = 0;
     loadHistory();
   }
   function clearDateRange() {
     el('filter-from').value = '';
     el('filter-to').value = '';
-    el('filter-days').value = '7';
+    activePreset = null;
+    updatePresetHighlight();
     historyOffset = 0;
     loadHistory();
   }
   function onDateRangeChange() {
-    el('filter-days').value = 'custom';
+    // Manual date input change → clear active preset
+    activePreset = null;
+    updatePresetHighlight();
     historyOffset = 0;
     loadHistory();
+  }
+  function updatePresetHighlight() {
+    for (const p of ['today', 'yesterday', '7d', '30d', '90d']) {
+      const btn = el('preset-' + p);
+      if (!btn) continue;
+      if (p === activePreset) btn.classList.add('active');
+      else btn.classList.remove('active');
+    }
   }
 
   // ------- Callback chip renderer (v4.6.0) -------
@@ -3535,14 +3587,48 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
   }
 
   // ------- JSON copy for client forward (v4.6.0) -------
+  // Supports both secure-context (navigator.clipboard) + legacy HTTP context (execCommand fallback).
+  // Dashboard diakses via http://IP:3010 — browser deny navigator.clipboard di non-secure context.
   async function copyRowJson(taskId) {
     const r = historyRowsCache.find(x => x.id === taskId);
     if (!r) { showToast('warn', 'Row tidak ditemukan di cache'); return; }
+    const text = JSON.stringify(r, null, 2);
     try {
-      await navigator.clipboard.writeText(JSON.stringify(r, null, 2));
-      showToast('success', \`JSON \${taskId} ter-copy ke clipboard\`);
+      if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast('success', \`JSON \${taskId} ter-copy ke clipboard\`);
+        return;
+      }
+      // Fallback: legacy execCommand via hidden textarea (HTTP non-secure context)
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '0';
+      ta.style.left = '0';
+      ta.style.width = '2em';
+      ta.style.height = '2em';
+      ta.style.padding = '0';
+      ta.style.border = 'none';
+      ta.style.outline = 'none';
+      ta.style.boxShadow = 'none';
+      ta.style.background = 'transparent';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try {
+        const ok = document.execCommand('copy');
+        if (ok) {
+          showToast('success', \`JSON \${taskId} ter-copy ke clipboard\`);
+        } else {
+          throw new Error('execCommand returned false');
+        }
+      } finally {
+        document.body.removeChild(ta);
+      }
     } catch (e) {
-      showToast('danger', 'Clipboard API gagal: ' + e.message);
+      showToast('danger', 'Copy gagal: ' + e.message);
     }
   }
 
@@ -3552,7 +3638,6 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
       const app = currentTab === 'all' ? 'all' : currentTab;
       const status = el('filter-status').value;
       const callback_status = el('filter-callback')?.value || 'all';
-      const daysVal = el('filter-days').value;
       const search = el('search-input').value.trim();
       const from = el('filter-from').value;
       const to = el('filter-to').value;
@@ -3561,12 +3646,10 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
         limit: String(HISTORY_PAGE_SIZE),
         offset: String(historyOffset),
       });
-      // Priority: explicit from/to → send as range; else days rolling
+      // Priority: explicit from/to → send as range; else server default days=7
       if (from && to) {
         params.set('from', from);
         params.set('to', to);
-      } else if (daysVal !== 'custom') {
-        params.set('days', daysVal);
       }
       if (search) params.set('search', search);
       const res = await fetch('/api/history?' + params.toString());
