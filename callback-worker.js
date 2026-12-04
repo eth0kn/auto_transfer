@@ -30,6 +30,10 @@ const BATCH            = parseInt(process.env.CALLBACK_WORKER_BATCH || '20', 10)
 const TIMEOUT_MS       = parseInt(process.env.CALLBACK_TIMEOUT_MS || '10000', 10);
 const MAX_ATTEMPTS     = parseInt(process.env.CALLBACK_MAX_ATTEMPTS || '5', 10);
 const MAX_AGE_HOURS    = parseInt(process.env.CALLBACK_MAX_AGE_HOURS || '24', 10);
+// v4.9.0 A3 — callback_delivery_log retention cron
+const LOG_RETENTION_DAYS   = parseInt(process.env.CALLBACK_DELIVERY_LOG_RETENTION_DAYS || '30', 10);
+const RESPONSE_BODY_MAX    = parseInt(process.env.CALLBACK_RESPONSE_BODY_MAX_BYTES || '65536', 10);
+const RETENTION_INTERVAL_MS = parseInt(process.env.CALLBACK_RETENTION_CRON_HOUR_INTERVAL || '6', 10) * 60 * 60 * 1000;
 
 // Backoff schedule in seconds — index = attempt just made.
 // attempt 1 → next retry in 30s, attempt 2 → 2m, etc.
@@ -42,6 +46,7 @@ const state = {
     pool: null,
     tickTimer: null,
     summaryTimer: null,
+    retentionTimer: null,
     shuttingDown: false,
     inFlight: 0,
     deliveredLast60s: 0,
@@ -101,7 +106,14 @@ async function deliver(row) {
         // 1. Re-validate URL (DNS poison guard — attack scenario: URL stored, DNS later resolves private IP)
         const sVal = await validateCallbackUrl(row.callback_url);
         if (!sVal.valid) {
-            log(`task=${taskKey} event=ssrf_reject attempt=${attempt} reason="${sVal.reason}"`);
+            log(`task=${taskKey} event=ssrf_reject attempt=${attempt} delivery_id=${deliveryId} reason="${sVal.reason}"`);
+            await insertDeliveryLog({
+                row, attempt, deliveryId, issuedAt,
+                payload: null, body: null, signature: null,
+                responseStatus: null, durationMs: 0,
+                responseBody: null, responseHeaders: null,
+                outcome: 'SSRF_REJECT', outcomeReason: sVal.reason,
+            });
             await markDead(taskKey, `ssrf_reject: ${sVal.reason}`);
             state.deadLast60s++;
             return;
@@ -153,11 +165,13 @@ async function deliver(row) {
         if (signature) headers['X-Autotransfer-Signature'] = signature;
 
         // 5. Fire HTTP POST with timeout (AbortController)
-        log(`task=${taskKey} event=sending attempt=${attempt} url=${sanitizeUrlForLog(row.callback_url)}`);
+        log(`task=${taskKey} event=sending attempt=${attempt} delivery_id=${deliveryId} url=${sanitizeUrlForLog(row.callback_url)}`);
         const t0 = Date.now();
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
         let outcome;
+        let responseBody = null;
+        let responseHeaders = null;
         try {
             // G1 HIGH-1 (2026-11-02): redirect:'manual' prevents SSRF via attacker-controlled
             // HTTPS server returning 302 Location: http://169.254.169.254/metadata (AWS/GCP
@@ -175,11 +189,21 @@ async function deliver(row) {
             const dur = Date.now() - t0;
             state.latencySumMs += dur;
             state.latencyCount++;
+            // v4.9.0 A3 — capture response body + headers untuk dispute-grade audit log.
+            // fail-open: kalau text() gagal (abort, encoding), stored as null.
+            try {
+                const rawBody = await res.text();
+                responseBody = rawBody && rawBody.length > RESPONSE_BODY_MAX
+                    ? rawBody.slice(0, RESPONSE_BODY_MAX) + `\n[truncated at ${RESPONSE_BODY_MAX} bytes]`
+                    : (rawBody || null);
+            } catch (_) { responseBody = null; }
+            try {
+                responseHeaders = Object.fromEntries(res.headers.entries());
+            } catch (_) { responseHeaders = null; }
+
             if (res.status >= 200 && res.status < 300) {
                 outcome = { kind: 'delivered', status: res.status, dur };
             } else if (res.status >= 300 && res.status < 400) {
-                // G1 HIGH-1: 3xx not followed → treat as retry with explicit reason so
-                // operator sees pattern in log (receiver misconfig vs SSRF probe attempt).
                 outcome = { kind: 'retry', status: res.status, dur, reason: `redirect:${res.status}` };
             } else if (res.status >= 400 && res.status < 500) {
                 outcome = { kind: 'dead_4xx', status: res.status, dur };
@@ -190,25 +214,43 @@ async function deliver(row) {
             clearTimeout(timer);
             const dur = Date.now() - t0;
             const reason = err.name === 'AbortError' ? `timeout:${TIMEOUT_MS}ms` : `net:${err.message || err.code || 'unknown'}`;
-            outcome = { kind: 'retry', dur, reason };
+            outcome = { kind: 'retry', dur, reason, netError: true, aborted: err.name === 'AbortError' };
         }
 
-        // 6. Persist outcome
+        // v4.9.0 A3 — resolve outcome enum untuk audit log (sebelum FSM update)
+        let outcomeEnum;
+        if (outcome.kind === 'delivered') outcomeEnum = 'DELIVERED';
+        else if (outcome.kind === 'dead_4xx') outcomeEnum = 'DEAD_4XX';
+        else if (outcome.reason && outcome.reason.startsWith('redirect:')) outcomeEnum = 'REDIRECT';
+        else if (outcome.aborted) outcomeEnum = 'TIMEOUT';
+        else if (outcome.netError) outcomeEnum = 'NET_ERROR';
+        else outcomeEnum = 'RETRY';  // 5xx
+
+        // Persist audit log entry fail-open (don't block FSM pada DB error)
+        await insertDeliveryLog({
+            row, attempt, deliveryId, issuedAt,
+            payload, body, signature,
+            responseStatus: outcome.status != null ? outcome.status : null,
+            durationMs: outcome.dur || 0,
+            responseBody, responseHeaders,
+            outcome: outcomeEnum, outcomeReason: outcome.reason || null,
+        });
+
+        // 6. Persist outcome di transfer_request FSM
         if (outcome.kind === 'delivered') {
-            log(`task=${taskKey} event=delivered attempt=${attempt} status=${outcome.status} duration_ms=${outcome.dur}`);
+            log(`task=${taskKey} event=delivered attempt=${attempt} delivery_id=${deliveryId} status=${outcome.status} duration_ms=${outcome.dur}`);
             await markDelivered(taskKey, attempt);
             state.deliveredLast60s++;
         } else if (outcome.kind === 'dead_4xx') {
-            log(`task=${taskKey} event=dead attempt=${attempt} status=${outcome.status} reason=4xx_client_reject`);
+            log(`task=${taskKey} event=dead attempt=${attempt} delivery_id=${deliveryId} status=${outcome.status} reason=4xx_client_reject`);
             await markDead(taskKey, `4xx:${outcome.status}`, attempt);
             state.deadLast60s++;
         } else {
-            await scheduleRetryOrDead(row, attempt, outcome.reason);
+            await scheduleRetryOrDead(row, attempt, outcome.reason, deliveryId);
         }
     } catch (err) {
-        log(`task=${taskKey} event=deliver_error attempt=${attempt} msg="${err.message}"`);
-        // Treat unexpected error as retryable transient
-        try { await scheduleRetryOrDead(row, attempt, `exception:${err.message}`); } catch (_) {}
+        log(`task=${taskKey} event=deliver_error attempt=${attempt} delivery_id=${deliveryId} msg="${err.message}"`);
+        try { await scheduleRetryOrDead(row, attempt, `exception:${err.message}`, deliveryId); } catch (_) {}
     } finally {
         state.inFlight--;
     }
@@ -244,19 +286,20 @@ async function markDead(taskId, reason, attempt) {
     );
 }
 
-async function scheduleRetryOrDead(row, attempt, reason) {
+async function scheduleRetryOrDead(row, attempt, reason, deliveryId) {
     const taskId = row.id;
+    const idTag = deliveryId ? ` delivery_id=${deliveryId}` : '';
     const ageMs = Date.now() - new Date(row.created_at).getTime();
     const ageHours = ageMs / 3600000;
     if (attempt >= MAX_ATTEMPTS || ageHours >= MAX_AGE_HOURS) {
-        log(`task=${taskId} event=dead attempt=${attempt} reason=exhausted_or_aged last_err="${reason}" ageH=${ageHours.toFixed(1)}`);
+        log(`task=${taskId} event=dead attempt=${attempt}${idTag} reason=exhausted_or_aged last_err="${reason}" ageH=${ageHours.toFixed(1)}`);
         await markDead(taskId, `exhausted: ${reason}`, attempt);
         state.deadLast60s++;
         return;
     }
     const backoffIndex = Math.min(attempt - 1, BACKOFF_SECONDS.length - 1);
     const nextSec = withJitter(BACKOFF_SECONDS[backoffIndex]);
-    log(`task=${taskId} event=retry attempt=${attempt} reason="${reason}" next_in_s=${nextSec}`);
+    log(`task=${taskId} event=retry attempt=${attempt}${idTag} reason="${reason}" next_in_s=${nextSec}`);
     await state.pool.query(
         `UPDATE transfer_request
          SET callback_attempts=?,
@@ -267,6 +310,104 @@ async function scheduleRetryOrDead(row, attempt, reason) {
         [attempt, reason, nextSec, taskId]
     );
     state.retriedLast60s++;
+}
+
+// ==========================================================
+// v4.9.0 A3 — Delivery log (append-only audit trail)
+// ==========================================================
+async function insertDeliveryLog(entry) {
+    // Fail-open: audit log tidak boleh block FSM. Kalau INSERT gagal, log warning tapi tetap return.
+    try {
+        if (!state.pool) return;
+        const row = entry.row;
+        let urlHost = '';
+        let urlPath = '';
+        try {
+            const u = new URL(row.callback_url);
+            urlHost = u.host;
+            urlPath = u.pathname + (u.search || '');
+            if (urlPath.length > 2048) urlPath = urlPath.slice(0, 2048);
+        } catch (_) { urlHost = '<invalid>'; urlPath = ''; }
+        await state.pool.query(
+            `INSERT INTO callback_delivery_log
+              (task_id, app_source, attempt, delivery_id,
+               callback_url_host, callback_url_path,
+               request_payload, request_signature, issued_at,
+               response_status, response_duration_ms,
+               response_body, response_headers,
+               outcome, outcome_reason)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+                row.id,
+                row.app_source,
+                entry.attempt,
+                entry.deliveryId,
+                urlHost,
+                urlPath,
+                entry.payload ? JSON.stringify(entry.payload) : JSON.stringify({ delivery_id: entry.deliveryId, attempt: entry.attempt, skipped: 'ssrf_reject' }),
+                entry.signature || null,
+                new Date(entry.issuedAt).toISOString().slice(0, 23).replace('T', ' '),
+                entry.responseStatus,
+                entry.durationMs,
+                entry.responseBody,
+                entry.responseHeaders ? JSON.stringify(entry.responseHeaders) : null,
+                entry.outcome,
+                entry.outcomeReason,
+            ]
+        );
+    } catch (e) {
+        log(`task=${entry.row && entry.row.id} event=audit_insert_error msg="${e.message}"`);
+    }
+}
+
+async function retentionTick() {
+    if (!state.pool || state.shuttingDown) return;
+    try {
+        const [res] = await state.pool.query(
+            `DELETE FROM callback_delivery_log
+             WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY)
+             LIMIT 5000`,
+            [LOG_RETENTION_DAYS]
+        );
+        const pruned = res.affectedRows || 0;
+        if (pruned > 0) {
+            log(`[cron] retention pruned ${pruned} callback_delivery_log rows (>${LOG_RETENTION_DAYS}d)`);
+        }
+    } catch (e) {
+        log(`[cron] retention error: ${e.message}`);
+    }
+}
+
+async function getTaskDetail(pool, taskId) {
+    if (!taskId) return null;
+    const [transferRows] = await pool.query(
+        `SELECT id AS task_id, app_source, bot_alias, bank_type, dest, amount,
+                status AS transfer_status, ref_number, message,
+                balance_after, balance_source,
+                callback_url, callback_status, callback_attempts, callback_last_error,
+                callback_last_attempt_at, callback_delivered_at, callback_next_attempt_at,
+                callback_secret IS NOT NULL AS callback_secret_present,
+                created_at, updated_at
+         FROM transfer_request WHERE id = ? LIMIT 1`,
+        [taskId]
+    );
+    if (!transferRows.length) return null;
+    const [logRows] = await pool.query(
+        `SELECT id, attempt, delivery_id, callback_url_host, callback_url_path,
+                request_payload, request_signature, issued_at,
+                response_status, response_duration_ms,
+                response_body, response_headers,
+                outcome, outcome_reason, created_at
+         FROM callback_delivery_log
+         WHERE task_id = ?
+         ORDER BY attempt ASC, created_at ASC`,
+        [taskId]
+    );
+    return {
+        transfer: transferRows[0],
+        delivery_log: logRows,
+        total_attempts: logRows.length,
+    };
 }
 
 // ==========================================================
@@ -352,7 +493,9 @@ function start(pool) {
     state.pool = pool;
     state.tickTimer = setInterval(tick, INTERVAL_MS);
     state.summaryTimer = setInterval(summaryTick, 60000);
-    log(`started interval=${INTERVAL_MS}ms batch=${BATCH} timeout=${TIMEOUT_MS}ms max_attempts=${MAX_ATTEMPTS} max_age_h=${MAX_AGE_HOURS}`);
+    // v4.9.0 A3 — retention cron (default every 6h)
+    state.retentionTimer = setInterval(retentionTick, RETENTION_INTERVAL_MS);
+    log(`started interval=${INTERVAL_MS}ms batch=${BATCH} timeout=${TIMEOUT_MS}ms max_attempts=${MAX_ATTEMPTS} max_age_h=${MAX_AGE_HOURS} log_retention=${LOG_RETENTION_DAYS}d`);
 }
 
 function shutdown() {
@@ -360,6 +503,7 @@ function shutdown() {
     state.shuttingDown = true;
     if (state.tickTimer) clearInterval(state.tickTimer);
     if (state.summaryTimer) clearInterval(state.summaryTimer);
+    if (state.retentionTimer) clearInterval(state.retentionTimer);
     log(`shutdown signal — stopping ticks, in_flight=${state.inFlight} (will finish on their own)`);
 }
 
@@ -465,4 +609,5 @@ module.exports = {
     getStats,
     listDead,
     replayTask,
+    getTaskDetail,
 };

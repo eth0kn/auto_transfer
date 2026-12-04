@@ -2061,6 +2061,109 @@ app.post('/api/dashboard/callbacks/replay/:task_id', requireAuth, async (req, re
     }
 });
 
+// v4.9.0 A3.4 — per-task callback detail + delivery log timeline (cookie-auth)
+app.get('/api/dashboard/callbacks/:task_id', requireAuth, async (req, res) => {
+    try {
+        const taskId = req.params.task_id;
+        const detail = await callbackWorker.getTaskDetail(pool, taskId);
+        if (!detail) return res.status(404).json({ error: 'task not found' });
+        res.json(detail);
+    } catch (err) {
+        console.error('[CALLBACK-DASHBOARD /detail]', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// v4.9.0 A3.6 — evidence bundle export sebagai Markdown
+app.get('/api/dashboard/callbacks/:task_id/evidence.md', requireAuth, async (req, res) => {
+    try {
+        const taskId = req.params.task_id;
+        const detail = await callbackWorker.getTaskDetail(pool, taskId);
+        if (!detail) return res.status(404).send('task not found');
+        const t = detail.transfer;
+        const fmt = (v) => (v == null ? '-' : String(v));
+        const fmtTs = (v) => {
+            if (!v) return '-';
+            try { return new Date(v).toISOString().replace('T', ' ').slice(0, 19) + ' UTC'; }
+            catch { return String(v); }
+        };
+        const lines = [];
+        lines.push(`# Callback Delivery Evidence — ${t.task_id}`);
+        lines.push('');
+        lines.push(`**Generated**: ${new Date().toISOString().replace('T', ' ').slice(0, 19)} UTC`);
+        lines.push(`**Source**: auto_transfer backend @ okta-prod`);
+        lines.push('');
+        lines.push('## Transfer Summary');
+        lines.push('');
+        lines.push(`- **Task ID**: \`${t.task_id}\``);
+        lines.push(`- **App source**: ${fmt(t.app_source)}`);
+        lines.push(`- **Bot alias**: ${fmt(t.bot_alias)}`);
+        lines.push(`- **Bank**: ${fmt(t.bank_type)}`);
+        lines.push(`- **Destination**: \`${fmt(t.dest)}\``);
+        lines.push(`- **Amount**: ${fmt(t.amount)}`);
+        lines.push(`- **Transfer status**: ${fmt(t.transfer_status)}`);
+        lines.push(`- **Ref number**: ${fmt(t.ref_number)}`);
+        lines.push(`- **Created at**: ${fmtTs(t.created_at)}`);
+        lines.push(`- **Completed at**: ${fmtTs(t.updated_at)}`);
+        lines.push('');
+        lines.push('## Callback State');
+        lines.push('');
+        lines.push(`- **Callback URL**: \`${fmt(t.callback_url)}\``);
+        lines.push(`- **HMAC signature**: ${t.callback_secret_present ? 'present (HMAC-SHA256 signed)' : 'none'}`);
+        lines.push(`- **Current status**: \`${fmt(t.callback_status)}\``);
+        lines.push(`- **Total attempts**: ${fmt(t.callback_attempts)}`);
+        lines.push(`- **Delivered at**: ${fmtTs(t.callback_delivered_at)}`);
+        lines.push(`- **Last attempt at**: ${fmtTs(t.callback_last_attempt_at)}`);
+        lines.push(`- **Next attempt at**: ${fmtTs(t.callback_next_attempt_at)}`);
+        if (t.callback_last_error) lines.push(`- **Last error**: \`${t.callback_last_error}\``);
+        lines.push('');
+        lines.push(`## Delivery Timeline (${detail.total_attempts} attempt${detail.total_attempts === 1 ? '' : 's'})`);
+        lines.push('');
+        if (!detail.delivery_log.length) {
+            lines.push('_No delivery log entries (audit log kosong — mungkin callback pre-v4.9.0 atau SSRF rejected sebelum audit infra)._');
+        } else {
+            for (const log of detail.delivery_log) {
+                lines.push(`### Attempt ${log.attempt} — ${log.outcome}`);
+                lines.push('');
+                lines.push(`- **Delivery ID**: \`${log.delivery_id}\``);
+                lines.push(`- **Issued at**: ${fmtTs(log.issued_at)}`);
+                lines.push(`- **URL**: \`https://${log.callback_url_host}${log.callback_url_path}\``);
+                lines.push(`- **Response status**: ${log.response_status != null ? log.response_status : 'network/timeout (no HTTP response)'}`);
+                lines.push(`- **Duration**: ${log.response_duration_ms}ms`);
+                if (log.outcome_reason) lines.push(`- **Outcome reason**: \`${log.outcome_reason}\``);
+                if (log.request_signature) lines.push(`- **HMAC signature sent**: \`${log.request_signature.slice(0, 20)}...\``);
+                if (log.response_body) {
+                    lines.push('');
+                    lines.push('**Response body:**');
+                    lines.push('```');
+                    lines.push(String(log.response_body).slice(0, 2000));
+                    if (log.response_body.length > 2000) lines.push('[...truncated in evidence export, full body di DB...]');
+                    lines.push('```');
+                }
+                if (log.response_headers) {
+                    lines.push('');
+                    lines.push('**Response headers:**');
+                    lines.push('```json');
+                    try { lines.push(JSON.stringify(typeof log.response_headers === 'string' ? JSON.parse(log.response_headers) : log.response_headers, null, 2)); }
+                    catch { lines.push(String(log.response_headers)); }
+                    lines.push('```');
+                }
+                lines.push('');
+            }
+        }
+        lines.push('---');
+        lines.push('');
+        lines.push('_Evidence generated by auto_transfer backend v4.9.0 Fase A3 audit infrastructure._');
+        const markdown = lines.join('\n');
+        res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="evidence-${taskId}.md"`);
+        res.send(markdown);
+    } catch (err) {
+        console.error('[CALLBACK-DASHBOARD /evidence.md]', err.message);
+        res.status(500).send('Error generating evidence: ' + err.message);
+    }
+});
+
 // ==========================================================
 // MULTI-USER DASHBOARD AUTH — USER CRUD
 // ADMIN_API_KEY protected (reuse requireAdminKey middleware).
@@ -3043,6 +3146,75 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
   .toast.danger { border-left-color: var(--danger); }
   @keyframes toast-in { from { opacity: 0; transform: translateX(20px); } to { opacity: 1; transform: translateX(0); } }
 
+  /* v4.9.0 A3.5: Callback detail drawer (slide-in from right + backdrop) */
+  .drawer-backdrop {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5);
+    z-index: 1100; opacity: 0; pointer-events: none;
+    transition: opacity 0.2s ease-out;
+  }
+  .drawer-backdrop.open { opacity: 1; pointer-events: auto; }
+  .drawer-panel {
+    position: fixed; top: 0; right: 0; height: 100vh;
+    width: min(680px, 100vw); background: var(--bg-shell);
+    border-left: 1px solid var(--border); box-shadow: var(--shadow-lg);
+    z-index: 1101; transform: translateX(100%);
+    transition: transform 0.25s ease-out;
+    display: flex; flex-direction: column;
+    overflow: hidden;
+  }
+  .drawer-panel.open { transform: translateX(0); }
+  .drawer-header {
+    padding: 14px 18px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--bg-elev); flex-shrink: 0;
+  }
+  .drawer-title { font-size: 14px; font-weight: 700; color: var(--fg); margin: 0; }
+  .drawer-subtitle { font-size: 11px; color: var(--fg-subtle); margin-top: 2px; font-family: 'JetBrains Mono', monospace; }
+  .drawer-close {
+    width: 32px; height: 32px; border-radius: var(--radius-sm);
+    background: transparent; border: 1px solid var(--border); color: var(--fg);
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; font-size: 18px; line-height: 1;
+  }
+  .drawer-close:hover { background: var(--bg-input); }
+  .drawer-body { flex: 1; overflow-y: auto; padding: 18px; }
+  .drawer-section { margin-bottom: 20px; }
+  .drawer-section h4 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--fg-subtle); margin: 0 0 8px 0; }
+  .drawer-info-grid { display: grid; grid-template-columns: 140px 1fr; gap: 6px 12px; font-size: 12px; }
+  .drawer-info-grid dt { color: var(--fg-subtle); }
+  .drawer-info-grid dd { margin: 0; color: var(--fg); word-break: break-word; }
+  .drawer-timeline { display: flex; flex-direction: column; gap: 10px; }
+  .drawer-attempt {
+    border: 1px solid var(--border); border-left: 3px solid var(--border-strong);
+    border-radius: var(--radius-sm); padding: 12px 14px;
+    background: var(--bg-elev); font-size: 12px;
+  }
+  .drawer-attempt.DELIVERED { border-left-color: var(--success); }
+  .drawer-attempt.DEAD_4XX, .drawer-attempt.DEAD_EXHAUSTED, .drawer-attempt.SSRF_REJECT { border-left-color: var(--danger); }
+  .drawer-attempt.RETRY, .drawer-attempt.REDIRECT, .drawer-attempt.NET_ERROR, .drawer-attempt.TIMEOUT { border-left-color: var(--warning); }
+  .drawer-attempt-head {
+    display: flex; align-items: center; gap: 8px; margin-bottom: 8px;
+    flex-wrap: wrap;
+  }
+  .drawer-attempt-num { font-weight: 700; }
+  .drawer-outcome-badge {
+    font-size: 10px; font-weight: 700; text-transform: uppercase;
+    padding: 2px 8px; border-radius: var(--radius-pill);
+    letter-spacing: 0.04em;
+  }
+  .drawer-pre {
+    background: var(--bg-input); border: 1px solid var(--border);
+    border-radius: var(--radius-sm); padding: 8px 10px;
+    font-family: 'JetBrains Mono', monospace; font-size: 11px;
+    max-height: 200px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+    margin: 6px 0 0 0;
+  }
+  .drawer-actions {
+    padding: 12px 18px; border-top: 1px solid var(--border);
+    display: flex; gap: 8px; flex-wrap: wrap; flex-shrink: 0;
+    background: var(--bg-elev);
+  }
+
   @media (max-width: 900px) {
     .app { grid-template-columns: 1fr; }
     .sidebar {
@@ -3064,6 +3236,9 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     .val-grid { grid-template-columns: 1fr; padding: 12px; }
     .bank-compare { grid-template-columns: 1fr; gap: 8px; }
     .dead-banner-cta { display: block; margin-left: 0; margin-top: 4px; }
+    .drawer-panel { width: 100vw; }
+    .drawer-info-grid { grid-template-columns: 1fr; gap: 2px 0; }
+    .drawer-info-grid dt { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; margin-top: 6px; }
     /* Prevent iOS auto-zoom on input focus — min 16px font */
     .search-box input, .filter-select,
     input[type="date"], input[type="text"], input[type="password"] {
@@ -3358,6 +3533,26 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
 
 <div id="toast-container"></div>
 
+<!-- v4.9.0 A3.5: Callback Detail Drawer -->
+<div class="drawer-backdrop" id="drawer-backdrop" onclick="closeDrawer()"></div>
+<aside class="drawer-panel" id="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+  <div class="drawer-header">
+    <div>
+      <h3 class="drawer-title" id="drawer-title">Callback Detail</h3>
+      <div class="drawer-subtitle" id="drawer-subtitle">—</div>
+    </div>
+    <button type="button" class="drawer-close" onclick="closeDrawer()" aria-label="Close">&times;</button>
+  </div>
+  <div class="drawer-body" id="drawer-body">
+    <div style="padding: 24px; text-align: center; color: var(--fg-subtle); font-size: 13px;">Memuat…</div>
+  </div>
+  <div class="drawer-actions" id="drawer-actions">
+    <button type="button" class="pill" onclick="exportEvidenceMd()" id="drawer-export">Download Evidence (.md)</button>
+    <button type="button" class="pill" onclick="copyDrawerJson()" id="drawer-copy">Copy JSON</button>
+    <button type="button" class="pill" id="drawer-replay" style="display:none;background:var(--danger);border-color:var(--danger);color:#fff;" onclick="drawerReplay()">Replay</button>
+  </div>
+</aside>
+
 <script src="/socket.io/socket.io.js"></script>
 <script>
   // ------- State -------
@@ -3563,6 +3758,179 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     const tbody = el('history-tbody');
     if (tbody) tbody.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
+
+  // v4.9.0 A3.5: Callback Detail Drawer
+  let currentDrawerTaskId = null;
+  let currentDrawerDetail = null;
+
+  function openCallbackDetail(taskId) {
+    currentDrawerTaskId = taskId;
+    currentDrawerDetail = null;
+    el('drawer-subtitle').textContent = taskId;
+    el('drawer-body').innerHTML = '<div style="padding: 24px; text-align: center; color: var(--fg-subtle); font-size: 13px;">Memuat…</div>';
+    el('drawer-replay').style.display = 'none';
+    el('drawer-backdrop').classList.add('open');
+    el('drawer-panel').classList.add('open');
+    document.body.style.overflow = 'hidden';
+    fetchDrawerDetail(taskId);
+  }
+
+  function closeDrawer() {
+    el('drawer-backdrop').classList.remove('open');
+    el('drawer-panel').classList.remove('open');
+    document.body.style.overflow = '';
+    currentDrawerTaskId = null;
+    currentDrawerDetail = null;
+  }
+
+  async function fetchDrawerDetail(taskId) {
+    try {
+      const res = await fetch(\`/api/dashboard/callbacks/\${encodeURIComponent(taskId)}\`);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: 'failed' }));
+        el('drawer-body').innerHTML = \`<div style="padding: 24px; text-align: center; color: var(--danger); font-size: 13px;">Error: \${escapeHtml(err.error || 'unknown')}</div>\`;
+        return;
+      }
+      const data = await res.json();
+      currentDrawerDetail = data;
+      renderDrawerContent(data);
+      if (data.transfer.callback_status === 'DEAD') {
+        el('drawer-replay').style.display = '';
+      }
+    } catch (e) {
+      el('drawer-body').innerHTML = \`<div style="padding: 24px; text-align: center; color: var(--danger); font-size: 13px;">Network error: \${escapeHtml(e.message)}</div>\`;
+    }
+  }
+
+  function renderDrawerContent(data) {
+    const t = data.transfer;
+    const parts = [];
+    parts.push('<div class="drawer-section">');
+    parts.push('<h4>Transfer</h4>');
+    parts.push('<dl class="drawer-info-grid">');
+    parts.push(\`<dt>Task ID</dt><dd class="mono">\${escapeHtml(t.task_id)}</dd>\`);
+    parts.push(\`<dt>App</dt><dd>\${escapeHtml(t.app_source)}</dd>\`);
+    parts.push(\`<dt>Bot alias</dt><dd>\${escapeHtml(t.bot_alias || '—')}</dd>\`);
+    parts.push(\`<dt>Bank · Dest</dt><dd>\${escapeHtml(t.bank_type || '—')} · \${escapeHtml(t.dest || '—')}</dd>\`);
+    parts.push(\`<dt>Amount</dt><dd>\${formatRupiah(t.amount)}</dd>\`);
+    parts.push(\`<dt>Status</dt><dd><span class="status-chip \${t.transfer_status}">\${t.transfer_status}</span></dd>\`);
+    parts.push(\`<dt>Ref number</dt><dd class="mono">\${escapeHtml(t.ref_number || '—')}</dd>\`);
+    parts.push(\`<dt>Created</dt><dd>\${formatDateTime(t.created_at)}</dd>\`);
+    parts.push(\`<dt>Completed</dt><dd>\${formatDateTime(t.updated_at)}</dd>\`);
+    parts.push('</dl></div>');
+
+    parts.push('<div class="drawer-section">');
+    parts.push('<h4>Callback State</h4>');
+    parts.push('<dl class="drawer-info-grid">');
+    parts.push(\`<dt>URL</dt><dd class="mono" style="font-size:11px;">\${escapeHtml(t.callback_url || '—')}</dd>\`);
+    parts.push(\`<dt>HMAC</dt><dd>\${t.callback_secret_present ? 'Signed (HMAC-SHA256)' : 'None'}</dd>\`);
+    parts.push(\`<dt>Status</dt><dd><span class="status-chip \${t.callback_status === 'DELIVERED' ? 'SUCCESS' : (t.callback_status === 'DEAD' ? 'FAILED' : 'PENDING')}">\${t.callback_status}</span></dd>\`);
+    parts.push(\`<dt>Attempts</dt><dd>\${t.callback_attempts}</dd>\`);
+    parts.push(\`<dt>Delivered</dt><dd>\${formatDateTime(t.callback_delivered_at)}</dd>\`);
+    parts.push(\`<dt>Last attempt</dt><dd>\${formatDateTime(t.callback_last_attempt_at)}</dd>\`);
+    if (t.callback_last_error) parts.push(\`<dt>Last error</dt><dd class="mono" style="color: var(--danger); font-size:11px;">\${escapeHtml(t.callback_last_error)}</dd>\`);
+    parts.push('</dl></div>');
+
+    parts.push(\`<div class="drawer-section"><h4>Delivery Timeline (\${data.total_attempts} attempt\${data.total_attempts === 1 ? '' : 's'})</h4>\`);
+    if (!data.delivery_log.length) {
+      parts.push('<div style="color: var(--fg-subtle); font-size: 12px; font-style: italic;">Belum ada audit log entry. Mungkin trx pre-v4.9.0 atau callback belum fire.</div>');
+    } else {
+      parts.push('<div class="drawer-timeline">');
+      for (const log of data.delivery_log) {
+        parts.push(\`<div class="drawer-attempt \${log.outcome}">\`);
+        parts.push('<div class="drawer-attempt-head">');
+        parts.push(\`<span class="drawer-attempt-num">Attempt \${log.attempt}</span>\`);
+        parts.push(\`<span class="drawer-outcome-badge" style="background:var(--bg-input);color:var(--fg-muted);">\${log.outcome}</span>\`);
+        if (log.response_status != null) parts.push(\`<span class="mono" style="font-size:11px;">HTTP \${log.response_status}</span>\`);
+        parts.push(\`<span style="color: var(--fg-subtle); font-size:11px;">\${log.response_duration_ms}ms</span>\`);
+        parts.push(\`<span style="color: var(--fg-subtle); font-size:11px; margin-left:auto;">\${formatDateTime(log.created_at)}</span>\`);
+        parts.push('</div>');
+        parts.push(\`<div style="color: var(--fg-subtle); font-size: 11px; font-family: 'JetBrains Mono', monospace;">\${escapeHtml(log.delivery_id)}</div>\`);
+        parts.push(\`<div style="color: var(--fg-subtle); font-size: 11px; margin-top: 4px;">→ \${escapeHtml(log.callback_url_host)}\${escapeHtml(log.callback_url_path)}</div>\`);
+        if (log.outcome_reason) parts.push(\`<div style="color: var(--warning); font-size: 11px; margin-top: 4px;">Reason: \${escapeHtml(log.outcome_reason)}</div>\`);
+        if (log.response_body) {
+          parts.push('<details style="margin-top: 8px;"><summary style="cursor: pointer; font-size: 11px; color: var(--info);">Response body</summary>');
+          parts.push(\`<pre class="drawer-pre">\${escapeHtml(String(log.response_body))}</pre>\`);
+          parts.push('</details>');
+        }
+        if (log.response_headers) {
+          parts.push('<details style="margin-top: 6px;"><summary style="cursor: pointer; font-size: 11px; color: var(--info);">Response headers</summary>');
+          let headersStr;
+          try {
+            const h = typeof log.response_headers === 'string' ? JSON.parse(log.response_headers) : log.response_headers;
+            headersStr = JSON.stringify(h, null, 2);
+          } catch (_) { headersStr = String(log.response_headers); }
+          parts.push(\`<pre class="drawer-pre">\${escapeHtml(headersStr)}</pre>\`);
+          parts.push('</details>');
+        }
+        parts.push('</div>');
+      }
+      parts.push('</div>');
+    }
+    parts.push('</div>');
+
+    el('drawer-body').innerHTML = parts.join('');
+  }
+
+  async function copyDrawerJson() {
+    if (!currentDrawerDetail) return;
+    const text = JSON.stringify(currentDrawerDetail, null, 2);
+    try {
+      if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast('success', 'JSON ter-copy ke clipboard');
+        return;
+      }
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      try {
+        const ok = document.execCommand('copy');
+        if (ok) showToast('success', 'JSON ter-copy ke clipboard');
+        else throw new Error('execCommand returned false');
+      } finally { document.body.removeChild(ta); }
+    } catch (e) {
+      showToast('danger', 'Copy gagal: ' + e.message);
+    }
+  }
+
+  function exportEvidenceMd() {
+    if (!currentDrawerTaskId) return;
+    const url = \`/api/dashboard/callbacks/\${encodeURIComponent(currentDrawerTaskId)}/evidence.md\`;
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = \`evidence-\${currentDrawerTaskId}.md\`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    showToast('success', 'Evidence .md diunduh');
+  }
+
+  async function drawerReplay() {
+    if (!currentDrawerTaskId) return;
+    const btn = el('drawer-replay');
+    btn.disabled = true; btn.textContent = 'Replay…';
+    try {
+      const res = await fetch(\`/api/dashboard/callbacks/replay/\${encodeURIComponent(currentDrawerTaskId)}\`, { method: 'POST' });
+      const payload = await res.json();
+      if (res.ok && payload.success) {
+        showToast('success', \`Replay \${currentDrawerTaskId} terjadwal\`);
+        setTimeout(() => { fetchDrawerDetail(currentDrawerTaskId); loadHistory(); loadStats(); }, 1500);
+      } else {
+        showToast('danger', \`Replay gagal: \${payload.reason || 'unknown'}\`);
+      }
+    } catch (e) {
+      showToast('danger', 'Replay error: ' + e.message);
+    } finally {
+      btn.disabled = false; btn.textContent = 'Replay';
+    }
+  }
+
+  // ESC key closes drawer
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && el('drawer-backdrop').classList.contains('open')) closeDrawer();
+  });
 
   // v4.8.0 A2.5 — replay callback dari row history DEAD
   async function replayCallback(taskId, btn) {
@@ -3922,7 +4290,8 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
             <td>\${callbackCell(r)}</td>
             <td>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button class="pill" type="button" onclick="copyRowJson('\${r.id}')" title="Copy JSON untuk forward ke client" style="padding:4px 8px;font-size:11px;">Copy JSON</button>
+                <button class="pill" type="button" onclick="openCallbackDetail('\${r.id}')" title="Lihat detail callback + timeline audit log" style="padding:4px 8px;font-size:11px;">Detail</button>
+                <button class="pill" type="button" onclick="copyRowJson('\${r.id}')" title="Copy JSON row untuk forward ke client" style="padding:4px 8px;font-size:11px;">Copy JSON</button>
                 \${r.callback_status === 'DEAD' ? \`<button class="pill" type="button" onclick="replayCallback('\${r.id}', this)" title="Resend callback (reset DEAD → PENDING)" style="padding:4px 8px;font-size:11px;background:var(--danger);border-color:var(--danger);color:#fff;">Replay</button>\` : ''}
               </div>
             </td>
