@@ -298,12 +298,42 @@ function sanitizeUrlForLog(url) {
 // ==========================================================
 // SUMMARY LOG (60s)
 // ==========================================================
-function summaryTick() {
+// v4.8.0 A2.7 — log every 60s regardless of activity + include oldest-PENDING-age
+// untuk detect worker stuck / silent failure window
+async function summaryTick() {
     const d = state.deliveredLast60s, r = state.retriedLast60s, x = state.deadLast60s;
-    if (d + r + x > 0) {
-        const avgLat = state.latencyCount > 0 ? Math.round(state.latencySumMs / state.latencyCount) : 0;
-        log(`[SUMMARY] window=60s delivered=${d} retried=${r} dead=${x} in_flight=${state.inFlight} avg_latency_ms=${avgLat}`);
+    const avgLat = state.latencyCount > 0 ? Math.round(state.latencySumMs / state.latencyCount) : 0;
+
+    // Query oldest PENDING age (seconds) — fail-open on error
+    let oldestPendingAgeSec = null;
+    let pendingCount = 0;
+    try {
+        if (state.pool) {
+            const [rows] = await state.pool.execute(
+                `SELECT COUNT(*) c,
+                        TIMESTAMPDIFF(SECOND, MIN(callback_next_attempt_at), NOW()) oldest_age
+                 FROM transfer_request
+                 WHERE callback_status = 'PENDING' AND callback_url IS NOT NULL`
+            );
+            pendingCount = Number(rows[0].c || 0);
+            oldestPendingAgeSec = rows[0].oldest_age != null ? Number(rows[0].oldest_age) : null;
+        }
+    } catch (_) { /* fail-open */ }
+
+    const parts = [
+        `window=60s`,
+        `delivered=${d}`,
+        `retried=${r}`,
+        `dead=${x}`,
+        `in_flight=${state.inFlight}`,
+        `avg_latency_ms=${avgLat}`,
+        `pending=${pendingCount}`,
+    ];
+    if (oldestPendingAgeSec != null && pendingCount > 0) {
+        parts.push(`oldest_pending_age_s=${oldestPendingAgeSec}`);
     }
+    log(`[SUMMARY] ${parts.join(' ')}`);
+
     state.deliveredLast60s = 0;
     state.retriedLast60s = 0;
     state.deadLast60s = 0;

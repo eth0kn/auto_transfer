@@ -1096,6 +1096,33 @@ app.get('/api/stats', requireAuth, async (req, res) => {
         const failedCount = Number(statusRows.find(r => r.status === 'FAILED')?.c || 0);
         const totalDone = successCount + failedCount;
 
+        // v4.8.0 A2.1-A2.4: callback metrics scoped by period
+        const [cbCounts] = await pool.execute(
+            `SELECT callback_status, COUNT(*) c
+             FROM transfer_request
+             WHERE ${whereRange} AND callback_url IS NOT NULL
+             GROUP BY callback_status`,
+            rangeArgs
+        );
+        const cbMap = { NONE: 0, PENDING: 0, DELIVERED: 0, DEAD: 0 };
+        for (const row of cbCounts) cbMap[row.callback_status] = Number(row.c);
+        const cbTerminal = cbMap.DELIVERED + cbMap.DEAD;
+        const [cbLatency] = await pool.execute(
+            `SELECT
+               AVG(TIMESTAMPDIFF(SECOND, updated_at, callback_delivered_at)) avg_sec,
+               MAX(TIMESTAMPDIFF(SECOND, updated_at, callback_delivered_at)) max_sec,
+               COUNT(*) samples
+             FROM transfer_request
+             WHERE ${whereRange} AND callback_status = 'DELIVERED' AND callback_delivered_at IS NOT NULL`,
+            rangeArgs
+        );
+        // Separate window: DEAD callback last 24h (independent dari period range, untuk sticky banner)
+        const [cbDead24h] = await pool.execute(
+            `SELECT COUNT(*) c
+             FROM transfer_request
+             WHERE callback_status = 'DEAD' AND callback_last_attempt_at > (NOW() - INTERVAL 24 HOUR)`
+        );
+
         res.json({
             today_count: Number(totalRows[0].c),
             today_sum: parseFloat(sumRows[0].s),
@@ -1104,6 +1131,18 @@ app.get('/api/stats', requireAuth, async (req, res) => {
             success_rate: totalDone > 0 ? +(successCount / totalDone).toFixed(4) : null,
             avg_processing_sec: avgRows[0].avg_sec ? Math.round(Number(avgRows[0].avg_sec)) : null,
             by_bank,
+            callback: {
+                pending: cbMap.PENDING,
+                delivered: cbMap.DELIVERED,
+                dead: cbMap.DEAD,
+                none: cbMap.NONE,
+                terminal: cbTerminal,
+                delivery_rate: cbTerminal > 0 ? +(cbMap.DELIVERED / cbTerminal).toFixed(4) : null,
+                avg_latency_sec: cbLatency[0].avg_sec ? Math.round(Number(cbLatency[0].avg_sec)) : null,
+                max_latency_sec: cbLatency[0].max_sec ? Math.round(Number(cbLatency[0].max_sec)) : null,
+                latency_samples: Number(cbLatency[0].samples || 0),
+                dead_24h: Number(cbDead24h[0].c || 0)
+            },
             range_wib: req.query.date || new Date(Date.now() + WIB_OFFSET_MS).toISOString().slice(0, 10),
             range_utc: { start: range.start, end: range.end }
         });
@@ -2005,6 +2044,23 @@ app.post('/api/admin/callbacks/replay/:task_id', requireAdminKey, async (req, re
     }
 });
 
+// v4.8.0 A2.5 — cookie-auth wrapper untuk replay dari dashboard (idem logic + audit trail)
+app.post('/api/dashboard/callbacks/replay/:task_id', requireAuth, async (req, res) => {
+    try {
+        const taskId = req.params.task_id;
+        const result = await callbackWorker.replayTask(pool, taskId);
+        if (result.success) {
+            callbackWorker.signalPickup();
+            console.log(`[CALLBACK-DASHBOARD /replay] ${taskId} by dashboard user`);
+            return res.json({ success: true, task_id: taskId });
+        }
+        return res.status(409).json({ success: false, reason: result.reason, task_id: taskId });
+    } catch (err) {
+        console.error('[CALLBACK-DASHBOARD /replay]', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // ==========================================================
 // MULTI-USER DASHBOARD AUTH — USER CRUD
 // ADMIN_API_KEY protected (reuse requireAdminKey middleware).
@@ -2716,6 +2772,55 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
   .stat-value.small { font-size: 20px; }
   .stat-value .unit { font-size: 12px; font-weight: 500; color: var(--fg-subtle); margin-left: 6px; }
   .stat-delta { font-size: 11px; color: var(--fg-subtle); display: flex; align-items: center; gap: 6px; font-weight: 500; }
+  /* v4.8.0 A2.3: clickable stat card untuk filter binding */
+  .stat-card-clickable { cursor: pointer; transition: transform 0.12s, border-color 0.12s; }
+  .stat-card-clickable:hover { transform: translateY(-2px); border-color: var(--accent, var(--brimo)); }
+
+  /* v4.8.0 A2.4: DEAD callback banner (sticky top) */
+  .dead-banner {
+    background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.4);
+    border-left: 3px solid var(--danger);
+    border-radius: var(--radius-md); padding: 12px 14px;
+    margin-bottom: 14px; cursor: pointer;
+    transition: background 0.12s;
+    font-size: 13px;
+  }
+  .dead-banner:hover { background: rgba(239, 68, 68, 0.15); }
+  .dead-banner-content { display: flex; align-items: center; gap: 10px; }
+  .dead-banner-icon {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--danger); flex-shrink: 0;
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7);
+    animation: dead-pulse 2s infinite;
+  }
+  @keyframes dead-pulse {
+    0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.6); }
+    70% { box-shadow: 0 0 0 10px rgba(239, 68, 68, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+  }
+  .dead-banner strong { color: var(--danger); }
+  .dead-banner-cta { color: var(--fg-subtle); font-size: 12px; margin-left: 8px; }
+
+  /* v4.8.0 A2.6: Per-bank comparison mini-cards */
+  .bank-compare {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px; margin-top: 14px;
+  }
+  .bank-compare-card {
+    background: var(--bg-elev); border: 1px solid var(--border);
+    border-left: 3px solid var(--bank-accent, var(--brimo));
+    border-radius: var(--radius-sm); padding: 12px 14px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .bank-compare-label {
+    font-size: 11px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--bank-accent, var(--brimo));
+  }
+  .bank-compare-row {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 12px; color: var(--fg-subtle);
+  }
+  .bank-compare-row .num-tab { color: var(--fg); font-weight: 600; }
 
   .tabs-wrap { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; border-bottom: 1px solid var(--border); }
   .tabs { display: flex; gap: 4px; }
@@ -2953,6 +3058,8 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     .stat-card { padding: 12px 14px; }
     .stat-value { font-size: 22px; }
     .val-grid { grid-template-columns: 1fr; padding: 12px; }
+    .bank-compare { grid-template-columns: 1fr; gap: 8px; }
+    .dead-banner-cta { display: block; margin-left: 0; margin-top: 4px; }
     /* Prevent iOS auto-zoom on input focus — min 16px font */
     .search-box input, .filter-select,
     input[type="date"], input[type="text"], input[type="password"] {
@@ -3052,7 +3159,19 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
 
     <!-- Warning banner saat Auto-Approve ON -->
     <div class="aa-warning" id="aa-warning" style="display:none">
-      ⚠️ <strong>Auto-Approve AKTIF</strong> — SEMUA transaksi (BRImo + myBCA + SeaBank) di-approve otomatis tanpa review admin. Pastikan matikan kembali setelah selesai.
+      <strong>Auto-Approve AKTIF</strong> — SEMUA transaksi (BRImo + myBCA + SeaBank) di-approve otomatis tanpa review admin. Pastikan matikan kembali setelah selesai.
+    </div>
+
+    <!-- v4.8.0 A2.4: Sticky top banner DEAD callback last 24h -->
+    <div class="dead-banner" id="dead-banner" style="display:none" onclick="scrollToCallbackFilter('DEAD')">
+      <div class="dead-banner-content">
+        <span class="dead-banner-icon"></span>
+        <div>
+          <strong>Callback DEAD terdeteksi:</strong>
+          <span id="dead-banner-count">0</span> callback gagal delivery 24 jam terakhir (sudah max retry 5× atau 4xx dari receiver).
+          <span class="dead-banner-cta">Klik untuk filter DEAD →</span>
+        </div>
+      </div>
     </div>
 
     <div class="stats-grid">
@@ -3075,6 +3194,44 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
         <div class="stat-label">Avg processing</div>
         <div class="stat-value num-tab" id="stat-avg">—</div>
         <div class="stat-delta" id="stat-avg-sub">memuat…</div>
+      </div>
+      <!-- v4.8.0 A2.1-A2.3: Callback metrics cards -->
+      <div class="stat-card" style="--accent: var(--success);">
+        <div class="stat-label">Callback delivery rate</div>
+        <div class="stat-value num-tab" id="stat-cb-rate">—</div>
+        <div class="stat-delta" id="stat-cb-rate-sub">memuat…</div>
+      </div>
+      <div class="stat-card" style="--accent: var(--info);">
+        <div class="stat-label">Callback latency</div>
+        <div class="stat-value num-tab" id="stat-cb-latency">—</div>
+        <div class="stat-delta" id="stat-cb-latency-sub">memuat…</div>
+      </div>
+      <div class="stat-card stat-card-clickable" style="--accent: var(--danger);" onclick="scrollToCallbackFilter('DEAD')" title="Klik untuk filter DEAD">
+        <div class="stat-label">DEAD callbacks</div>
+        <div class="stat-value num-tab" id="stat-cb-dead">—</div>
+        <div class="stat-delta" id="stat-cb-dead-sub">memuat…</div>
+      </div>
+    </div>
+
+    <!-- v4.8.0 A2.6: Per-bank mini-cards comparison -->
+    <div class="bank-compare" id="bank-compare">
+      <div class="bank-compare-card" style="--bank-accent: var(--brimo);" data-bank="brimo">
+        <div class="bank-compare-label">BRImo</div>
+        <div class="bank-compare-row"><span>Volume</span><span class="num-tab" id="bank-brimo-count">—</span></div>
+        <div class="bank-compare-row"><span>Nilai</span><span class="num-tab" id="bank-brimo-sum">—</span></div>
+        <div class="bank-compare-row"><span>Success rate</span><span class="num-tab" id="bank-brimo-rate">—</span></div>
+      </div>
+      <div class="bank-compare-card" style="--bank-accent: var(--mybca);" data-bank="mybca">
+        <div class="bank-compare-label">myBCA</div>
+        <div class="bank-compare-row"><span>Volume</span><span class="num-tab" id="bank-mybca-count">—</span></div>
+        <div class="bank-compare-row"><span>Nilai</span><span class="num-tab" id="bank-mybca-sum">—</span></div>
+        <div class="bank-compare-row"><span>Success rate</span><span class="num-tab" id="bank-mybca-rate">—</span></div>
+      </div>
+      <div class="bank-compare-card" style="--bank-accent: var(--seabank);" data-bank="seabank">
+        <div class="bank-compare-label">SeaBank</div>
+        <div class="bank-compare-row"><span>Volume</span><span class="num-tab" id="bank-seabank-count">—</span></div>
+        <div class="bank-compare-row"><span>Nilai</span><span class="num-tab" id="bank-seabank-sum">—</span></div>
+        <div class="bank-compare-row"><span>Success rate</span><span class="num-tab" id="bank-seabank-rate">—</span></div>
       </div>
     </div>
 
@@ -3340,7 +3497,88 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
         el('stat-avg').innerHTML = m > 0 ? \`\${m}<span class="unit">m \${sec}s</span>\` : \`\${sec}<span class="unit">s</span>\`;
         el('stat-avg-sub').textContent = 'dari task SUCCESS hari ini';
       }
+
+      // v4.8.0 A2.1-A2.4: Callback metrics cards + DEAD banner
+      const cb = s.callback || {};
+      if (cb.delivery_rate === null || cb.delivery_rate === undefined) {
+        el('stat-cb-rate').textContent = '—';
+        el('stat-cb-rate-sub').textContent = 'belum ada callback terminal';
+      } else {
+        el('stat-cb-rate').innerHTML = \`\${(cb.delivery_rate * 100).toFixed(1)}<span class="unit">%</span>\`;
+        el('stat-cb-rate-sub').textContent = \`\${cb.delivered}/\${cb.terminal} delivered\`;
+      }
+      if (cb.avg_latency_sec == null) {
+        el('stat-cb-latency').textContent = '—';
+        el('stat-cb-latency-sub').textContent = 'belum ada callback delivered';
+      } else {
+        const ms = cb.avg_latency_sec;
+        el('stat-cb-latency').innerHTML = ms >= 60
+          ? \`\${Math.floor(ms / 60)}<span class="unit">m \${ms % 60}s</span>\`
+          : \`\${ms}<span class="unit">s</span>\`;
+        el('stat-cb-latency-sub').textContent = \`avg · max \${cb.max_latency_sec ?? '—'}s · \${cb.latency_samples} sample\`;
+      }
+      el('stat-cb-dead').textContent = (cb.dead ?? 0).toLocaleString('id-ID');
+      el('stat-cb-dead-sub').textContent = cb.pending
+        ? \`\${cb.pending} pending retry\`
+        : (cb.dead > 0 ? 'periode ini' : 'bersih');
+
+      // Sticky DEAD banner — show kalau dead_24h > 0 (independent dari period)
+      const banner = el('dead-banner');
+      if (banner) {
+        if ((cb.dead_24h ?? 0) > 0) {
+          el('dead-banner-count').textContent = cb.dead_24h;
+          banner.style.display = 'block';
+        } else {
+          banner.style.display = 'none';
+        }
+      }
+
+      // v4.8.0 A2.6: Per-bank comparison cards
+      for (const bank of ['brimo', 'mybca', 'seabank']) {
+        const b = s.by_bank?.[bank] || {};
+        const cEl = el(\`bank-\${bank}-count\`);
+        const sEl = el(\`bank-\${bank}-sum\`);
+        const rEl = el(\`bank-\${bank}-rate\`);
+        if (cEl) cEl.textContent = (b.count ?? 0).toLocaleString('id-ID');
+        if (sEl) sEl.textContent = formatRupiah(b.sum || 0);
+        if (rEl) rEl.innerHTML = b.success_rate === null || b.success_rate === undefined
+          ? '—'
+          : \`\${(b.success_rate * 100).toFixed(1)}<span class="unit">%</span>\`;
+      }
     } catch (e) { console.error('loadStats', e); }
+  }
+
+  // v4.8.0 A2.3/A2.4 — scroll + set callback filter dropdown + reload
+  function scrollToCallbackFilter(status) {
+    const sel = el('filter-callback');
+    if (sel) {
+      sel.value = status;
+      historyOffset = 0;
+      loadHistory();
+    }
+    const tbody = el('history-tbody');
+    if (tbody) tbody.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  // v4.8.0 A2.5 — replay callback dari row history DEAD
+  async function replayCallback(taskId, btn) {
+    if (!taskId) return;
+    const origText = btn ? btn.textContent : '';
+    try {
+      if (btn) { btn.disabled = true; btn.textContent = 'Replay…'; }
+      const res = await fetch(\`/api/dashboard/callbacks/replay/\${encodeURIComponent(taskId)}\`, { method: 'POST' });
+      const payload = await res.json();
+      if (res.ok && payload.success) {
+        showToast('success', \`Replay \${taskId} terjadwal — worker akan retry\`);
+        setTimeout(() => { loadHistory(); loadStats(); }, 1500);
+      } else {
+        showToast('danger', \`Replay gagal: \${payload.reason || payload.error || 'unknown'}\`);
+        if (btn) { btn.disabled = false; btn.textContent = origText; }
+      }
+    } catch (e) {
+      showToast('danger', 'Replay error: ' + e.message);
+      if (btn) { btn.disabled = false; btn.textContent = origText; }
+    }
   }
 
   // ------- Load queue -------
@@ -3679,7 +3917,10 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
             <td class="col-ref">\${r.ref_number || '—'}</td>
             <td>\${callbackCell(r)}</td>
             <td>
-              <button class="pill" type="button" onclick="copyRowJson('\${r.id}')" title="Copy JSON untuk forward ke client" style="padding:4px 8px;font-size:11px;">Copy JSON</button>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="pill" type="button" onclick="copyRowJson('\${r.id}')" title="Copy JSON untuk forward ke client" style="padding:4px 8px;font-size:11px;">Copy JSON</button>
+                \${r.callback_status === 'DEAD' ? \`<button class="pill" type="button" onclick="replayCallback('\${r.id}', this)" title="Resend callback (reset DEAD → PENDING)" style="padding:4px 8px;font-size:11px;background:var(--danger);border-color:var(--danger);color:#fff;">Replay</button>\` : ''}
+              </div>
             </td>
           </tr>
         \`).join('');
