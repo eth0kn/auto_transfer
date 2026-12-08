@@ -4,11 +4,14 @@
 
 const mysql = require('mysql2/promise');
 
+// Pool timezone '+00:00' (UTC) — sinkron dgn unified-backend pool
+// (index.js:62). Semua query tanggal pakai UTC range string eksplisit.
 const pool = mysql.createPool({
     host: process.env.DB_HOST || 'localhost',
     user: process.env.DB_USER || 'root',
     password: process.env.DB_PASSWORD || '',
     database: process.env.DB_NAME || 'auto_transfer_db_unified',
+    timezone: '+00:00',
     waitForConnections: true,
     connectionLimit: 10,
     queueLimit: 0

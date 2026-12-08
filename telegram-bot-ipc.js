@@ -8,6 +8,20 @@ const crypto = require('crypto');
 const express = require('express');
 const router = express.Router();
 
+// WIB (Asia/Jakarta, UTC+7) day boundary helper — mirror index.js:143-151.
+// Lokal di-module ini (bukan impor) untuk hindari coupling + sederhana.
+// Return: { start, end } UTC datetime string 'YYYY-MM-DD HH:mm:ss' siap
+// dipakai sebagai MySQL param dgn pool timezone '+00:00'.
+const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
+function wibDayRangeUtc(dayOffset = 0) {
+    const now = Date.now();
+    const wibTodayMidnightUtcMs = Math.floor((now + WIB_OFFSET_MS) / 86400000) * 86400000 - WIB_OFFSET_MS;
+    const startUtcMs = wibTodayMidnightUtcMs + dayOffset * 86400000;
+    const endUtcMs = startUtcMs + 86400000;
+    const fmt = (ms) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+    return { start: fmt(startUtcMs), end: fmt(endUtcMs) };
+}
+
 // Shared pool reference set by setDb()
 let pool = null;
 function setDb(p) { pool = p; }
@@ -335,14 +349,19 @@ router.get('/status', async (req, res) => {
             `SELECT app_source, status, COUNT(*) AS cnt FROM transfer_request
              WHERE status IN ('PENDING','PROCESSING') GROUP BY app_source, status`
         );
+        // Range WIB today (UTC string) — bypass CURDATE()/DATE() yg sensitif
+        // ke MySQL session_tz. Pool timezone '+00:00' → UTC param = UTC storage,
+        // direct comparable.
+        const todayRange = wibDayRangeUtc(0);
         const [todayStats] = await pool.execute(
             `SELECT app_source,
                     COUNT(*) AS total,
                     SUM(status = 'SUCCESS') AS success_cnt,
                     SUM(status = 'FAILED') AS failed_cnt
              FROM transfer_request
-             WHERE DATE(created_at) = CURDATE()
-             GROUP BY app_source`
+             WHERE created_at >= ? AND created_at < ?
+             GROUP BY app_source`,
+            [todayRange.start, todayRange.end]
         );
 
         // Bot sockets online per app_source (iterate injected Map keys)

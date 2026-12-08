@@ -59,11 +59,18 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
 
+// Pool `timezone: '+00:00'` (UTC) — mysql2 kirim Date param pakai UTC string
+// dan parse row TIMESTAMP balik pakai UTC. Semua query tanggal pakai
+// wibDayRangeUtc()/wibDateToUtcRange() yang generate UTC datetime string,
+// jadi UTC-storage + UTC-wire sejalan. Jangan pakai '+07:00' karena
+// wibDayRangeUtc() dan filter /api/history + /api/stats asumsi WIB->UTC
+// conversion sudah di-handle sisi JS.
 const pool = mysql.createPool({
     host: process.env.DB_HOST || 'localhost',
     user: process.env.DB_USER || 'root',
     password: process.env.DB_PASSWORD || '',
     database: process.env.DB_NAME || 'auto_transfer_db_unified',
+    timezone: '+00:00',
     waitForConnections: true,
     connectionLimit: 50,
     queueLimit: 0
@@ -4118,10 +4125,14 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
   let historyRowsCache = [];  // cache current page rows untuk JSON copy lookup
 
   // ------- Date-range helpers (v4.6.0) -------
+  // Return 'YYYY-MM-DD' di zona Asia/Jakarta (WIB, UTC+7), independent dari
+  // browser TZ. en-CA locale native emit ISO date format YYYY-MM-DD.
+  // Fix v4.8.2: formula lama "now + (7*60 - getTimezoneOffset()) * 60000"
+  // keliru — di browser WIB getTimezoneOffset = -420, jadi (420-(-420))*60000
+  // = +14 jam alih-alih +7 jam. Preset Hari ini jadi return besok mulai
+  // 17:00 WIB. Explicit Intl API tidak rentan ke OS TZ browser.
   function todayWibIso() {
-    const now = new Date();
-    const wibMs = now.getTime() + (7 * 60 - now.getTimezoneOffset()) * 60000;
-    return new Date(wibMs).toISOString().slice(0, 10);
+    return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
   }
   // activePreset tracks current filter preset ('today'/'yesterday'/'7d'/'30d'/'90d'/null)
   // Used to highlight active preset button. null = custom range atau default.
