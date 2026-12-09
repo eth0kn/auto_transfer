@@ -65,6 +65,12 @@ const io = new Server(server, { cors: { origin: '*' } });
 // jadi UTC-storage + UTC-wire sejalan. Jangan pakai '+07:00' karena
 // wibDayRangeUtc() dan filter /api/history + /api/stats asumsi WIB->UTC
 // conversion sudah di-handle sisi JS.
+//
+// Fix v4.9.2 B-A2: Pool `timezone` option mysql2 CLIENT-SIDE ONLY — tidak
+// execute SET time_zone di koneksi. MySQL server session_tz default SYSTEM
+// = OS tz (WIB di okta-prod). Hasil double-shift +7h di dashboard display.
+// Force server session_tz '+00:00' via pool 'connection' event handler
+// supaya NOW()/TIMESTAMP SELECT emit UTC string yang match mysql2 parse.
 const pool = mysql.createPool({
     host: process.env.DB_HOST || 'localhost',
     user: process.env.DB_USER || 'root',
@@ -74,6 +80,11 @@ const pool = mysql.createPool({
     waitForConnections: true,
     connectionLimit: 50,
     queueLimit: 0
+});
+pool.on('connection', (conn) => {
+    conn.query("SET time_zone='+00:00'", (err) => {
+        if (err) console.warn('[MySQL] SET session time_zone=UTC failed:', err.message);
+    });
 });
 
 // ==========================================================
@@ -3593,15 +3604,17 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     if (n === null || n === undefined) return 'Rp —';
     return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(Number(n));
   }
+  // Fix v4.9.2 B-A2: Force timeZone 'Asia/Jakarta' — defense-in-depth untuk
+  // operator di tz non-WIB. Tanpa opsi ini, formatter pakai browser local tz.
   function formatTime(iso) {
     if (!iso) return '—';
     const d = new Date(iso);
-    return d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    return d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'Asia/Jakarta' });
   }
   function formatDateTime(iso) {
     if (!iso) return '—';
     const d = new Date(iso);
-    return d.toLocaleString('id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+    return d.toLocaleString('id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Jakarta' });
   }
   function initials(name) {
     if (!name) return '?';
@@ -4353,8 +4366,14 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
       const running = [];
       const stopped = [];
       for (const group of (payload.groups || [])) {
-        // group status: 'ok' | 'offline' | 'error' — only accounts from 'ok' RDPs listed
-        if (group.status !== 'ok' || !Array.isArray(group.accounts)) continue;
+        // group status: 'ok' | 'partial' | 'offline' | 'error'
+        // - 'ok': control socket responded dengan accounts array (full fields)
+        // - 'partial': Fix v4.9.2 B-A1 — control socket missing/timeout tapi
+        //   bot engine socket alive. Backend derive alias dari botSockets.
+        //   Fields degraded: keep_balance, mutasi_enabled, mirror_enabled null.
+        //   Acc marked _degraded:true — render dengan visual indicator.
+        // - 'offline' / 'error': group hidden (no fallback possible).
+        if ((group.status !== 'ok' && group.status !== 'partial') || !Array.isArray(group.accounts)) continue;
         for (const acc of group.accounts) {
           const row = {
             alias: acc.alias,
@@ -4363,6 +4382,8 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
             device_id: acc.device_id,
             bot_state: acc.bot_state,
             mirror_enabled: acc.mirror_enabled,
+            _degraded: !!acc._degraded,
+            _group_status: group.status,
           };
           if (acc.bot_state === 'running') running.push(row);
           else stopped.push(row);
@@ -4376,11 +4397,16 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
       const totalAcc = (payload.totals && payload.totals.accounts) || (running.length + stopped.length);
       el('bot-online-count').textContent = \`\${running.length} / \${totalAcc}\`;
       renderBotList();
-      // Surface offline RDPs as a subtle warning (operator sees stopped bots from
-      // offline RDPs as HIDDEN — the accounts there cannot be fetched).
-      const offlineRdps = (payload.groups || []).filter(g => g.status === 'offline').length;
+      // Surface RDP state — offline (full hide) + partial (degraded fallback).
+      const groups = payload.groups || [];
+      const offlineRdps = groups.filter(g => g.status === 'offline').length;
+      const partialRdps = groups.filter(g => g.status === 'partial').length;
       if (offlineRdps > 0) {
         console.warn(\`[loadAccounts] \${offlineRdps} RDP(s) offline — accounts hidden\`);
+      }
+      if (partialRdps > 0) {
+        const partialList = groups.filter(g => g.status === 'partial').map(g => g.rdp_hostname).join(', ');
+        console.warn(\`[loadAccounts] \${partialRdps} RDP(s) partial (control socket gap, bot aktif) — \${partialList}\`);
       }
     } catch (e) {
       console.error('loadAccounts', e);
@@ -4403,11 +4429,18 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
       const action = isRunning ? 'stop' : 'start';
       const bank = r.app_source || inferBankFromRdp(r.rdp_hostname);
       const bankTag = bank ? \`<span class="bot-bank \${bank}" style="margin-right: 8px;">\${bankShort(bank)}</span>\` : '';
+      // Fix v4.9.2 B-A1: degraded indicator — control socket gap fallback.
+      // Visual cue tipis (opacity + badge ⚠) biar operator aware tapi tidak
+      // ganggu alur normal. Tooltip jelaskan kondisi.
+      const degradedBadge = r._degraded
+        ? \`<span class="bot-degraded-badge" title="Control socket transient — alias dari bot engine. 3 field (keep_balance/mutasi/mirror) tidak tersedia sampai control socket re-register." style="margin-right: 6px; font-size: 11px; color: #d97706;">⚠</span>\`
+        : '';
+      const rowStyle = r._degraded ? 'opacity: 0.75;' : '';
       return \`
-        <div class="bot-item-row" data-alias="\${escapeHtml(r.alias)}" data-rdp="\${escapeHtml(r.rdp_hostname)}">
+        <div class="bot-item-row" data-alias="\${escapeHtml(r.alias)}" data-rdp="\${escapeHtml(r.rdp_hostname)}" style="\${rowStyle}">
           <div class="bot-dot \${isRunning ? 'online' : 'offline'}"></div>
           <div class="bot-meta">
-            <div class="bot-name">\${escapeHtml(r.alias)}</div>
+            <div class="bot-name">\${degradedBadge}\${escapeHtml(r.alias)}</div>
             <div class="bot-info">\${escapeHtml(r.device_id || '—')} · \${escapeHtml(r.rdp_hostname)}</div>
           </div>
           <div style="display:flex; align-items:center;">

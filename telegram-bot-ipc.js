@@ -154,6 +154,37 @@ async function fanoutAliasLookup(alias, operatorChatId, opts = {}) {
  * Each account row (non-sensitive): { account_id, alias, device_id, remote_ip,
  *   keep_balance, mutasi_enabled, mirror_enabled, bot_state }
  */
+// Fix v4.9.2 B-A1: Derive degraded accounts dari botSockets saat control
+// socket missing. Pattern "bot engine aktif (socket connected) + control
+// socket gap" terjadi di transient reconnect window antara backend
+// rdpControlSockets.delete() (disconnect handler) dan clientapp re-emit
+// rdp:control_register (next socket.io 'connect' event). Dashboard GET
+// pas window ini → rdp_offline → frontend silent drop. Fallback ini expose
+// alias dari bot engine metadata supaya operator tetap visible.
+//
+// Fields hilang di degraded: keep_balance, mutasi_enabled, mirror_enabled
+// (SQLite clientapp local only, butuh control socket query). Frontend
+// render `_degraded: true` dengan styling warning.
+function deriveDegradedAccountsFromBotSockets(rdp_hostname) {
+    if (!botSocketsRef) return [];
+    const list = [];
+    for (const [key, sock] of botSocketsRef.entries()) {
+        if (!sock || !sock.connected || sock.disconnected_at) continue;
+        if (sock.rdp_hostname !== rdp_hostname) continue;
+        list.push({
+            alias: sock.alias || key.split(':').slice(1).join(':'),
+            device_id: sock.device_id || null,
+            remote_ip: sock.remote_ip || null,
+            keep_balance: null,
+            mutasi_enabled: null,
+            mirror_enabled: null,
+            bot_state: 'running',
+            _degraded: true
+        });
+    }
+    return list;
+}
+
 async function fanoutListAccounts(operatorChatId, opts = {}) {
     const rdpList = await getOperatorScopeRdps(operatorChatId);
     const groups = [];
@@ -172,7 +203,26 @@ async function fanoutListAccounts(operatorChatId, opts = {}) {
         }
         const r = s.value;
         if (!r.ok) {
-            const mapped = (r.error === 'rdp_offline' || r.error === 'rdp_timeout') ? 'offline' : 'error';
+            const isOffline = (r.error === 'rdp_offline' || r.error === 'rdp_timeout');
+            if (isOffline) {
+                const degraded = deriveDegradedAccountsFromBotSockets(rdp);
+                if (degraded.length > 0) {
+                    degraded.sort((a, b) => String(a.alias).localeCompare(String(b.alias)));
+                    for (const a of degraded) {
+                        totalAccounts++;
+                        if (a.bot_state === 'running') totalRunning++;
+                        else totalStopped++;
+                    }
+                    groups.push({
+                        rdp_hostname: rdp,
+                        status: 'partial',
+                        accounts: degraded,
+                        detail: `control socket ${r.error} — showing ${degraded.length} alias from bot engine sockets (3 fields degraded: keep_balance, mutasi_enabled, mirror_enabled)`
+                    });
+                    continue;
+                }
+            }
+            const mapped = isOffline ? 'offline' : 'error';
             groups.push({ rdp_hostname: rdp, status: mapped, accounts: [], detail: r.detail || r.error });
             continue;
         }
