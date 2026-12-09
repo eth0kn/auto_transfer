@@ -16,6 +16,7 @@
 - **Clientapp CLAUDE.md governance** self-contained + sync via `brimoclientapp/scripts/sync-governance.js` ke 2 sibling. Backend tidak ikut sync (§13).
 - **Cross-repo feature parity** tracked di `brimoclientapp/docs/FEATURE-PARITY-MATRIX.md` (master, gitignored, local-only).
 - **Related:** `../licenses-manager` (clientapp activation @ okta-dev :3001, no direct auto_transfer dependency).
+- **Infra docs SOT:** `../infra-tailscale/` — repo dedicated dokumentasi Tailscale fleet + Headscale control plane + Mirror (scrcpy) + VPS inventory + RDP convention + playbooks troubleshooting. Baca `../infra-tailscale/CLAUDE.md` saat debug infra (mirror blank, Tailscale version issue, Headscale admin). GitHub: `git@github.com:eth0kn/infra-tailscale.git` (private).
 
 ---
 
