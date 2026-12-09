@@ -5,7 +5,7 @@
 **Created**: 2026-12-10
 **Scope**: Backend-only fix di repo `auto_transfer`. Zero clientapp change (brimo/mybca/seabank intact).
 **Session scope**: `backend-only`
-**Status**: 🔄 In-progress (apply + Track A ✅, pending Track B user prod test)
+**Status**: ✅ Shipped (apply + Track A + deploy + Track B ✅ verified 2026-12-10)
 **Target release**: v4.9.2 (patch bump)
 **Rollback budget**: OTA retention 3 versions di okta-dev2 feed
 
@@ -37,8 +37,8 @@
 | **B-A2.2** | Pool `connection` event `SET time_zone='+00:00'` di secondary pool | `telegram-bot/db.js` pool `connection` handler | `telegram-bot/db.js:23-28` | 5 | ✅ applied |
 | **B-A2.3** | Frontend formatter force `timeZone: 'Asia/Jakarta'` (defense-in-depth) | `index.js` formatTime/formatDateTime | `index.js:3607-3618` | 2 | ✅ applied |
 | **V-1** | Track A verify: node --check + grep marker | — | all touched files | — | ✅ pass |
-| **V-2** | Track B verify prod: dashboard load + timestamp WIB correct + degraded RDP test | — | okta-prod live | — | ⏳ pending user |
-| **D-1** | Commit + release v4.9.2 + deploy okta-prod | — | — | — | ⏳ pending user approval |
+| **V-2** | Track B verify prod: dashboard load + timestamp WIB correct + degraded RDP test | — | okta-prod live | — | ✅ pass (timestamp WIB ✓, alias sidebar lengkap pasca RDP-TF-BRImo4 approve) |
+| **D-1** | Commit + release v4.9.2 + deploy okta-prod | `655edfa` commit | unified-backend + telegram-bot PM2 reloaded okta-prod 2026-12-10 01:43 WIB | — | ✅ deployed |
 
 ---
 ## 3. Decision Log
@@ -52,6 +52,8 @@
 | D-5 | H1 verified | MySQL okta-prod `time_zone=SYSTEM`, `system_time_zone=WIB`. `NOW()=2026-12-10 01:37:24` vs `UTC_TIMESTAMP()=2026-12-09 18:37:24` = exact +7h diff. H1 confirmed 100%. Apply proceed. | 2026-12-10 |
 | D-6 | Mini-scan G1 (§9 R8) | Happy path: `'ok'` branch unchanged, existing behavior intact. Reject path: control socket missing + NO bot sockets → tetap return 'offline' (bukan empty partial). Concurrency: `pool.on('connection')` async query pause koneksi sampai SET selesai, safe. Edge: `botSocketsRef` null → derive returns `[]` → fallback graceful ke 'offline'. | 2026-12-10 |
 | D-7 | Template literal backtick-in-comment gotcha | Initial Track A fail karena comment `_degraded: true` dengan backtick di dalam HTML_DASHBOARD template literal string break outer string. Fix: remove backtick di comment. Same class bug sebagai lesson [[feedback_js_timezone_arithmetic]]. | 2026-12-10 |
+| D-8 | Issue B-A3 identified post Track B — RDP pending filter | User report "banyak bot belum muncul" post-deploy v4.9.2. Investigasi: `/api/mirror/devices` 47 bot sockets aktif di 7 RDP. `rdp_registry` showing RDP-TF-BRImo4 status=pending (7 bot termasuk Riski Lubis affected). `getOperatorScopeRdps` filter `status='approved'` → BRImo4 invisible entirely. Beda root cause dari control socket gap. Fix: owner approve RDP-TF-BRImo4 via Telegram bot. Dashboard langsung lengkap. | 2026-12-10 |
+| D-9 | bound_ts_ip NULL untuk RDP-TF-myBCA4/5 — WAI | Telegram reply tampil `IP: -` untuk 2 RDP approved. Verified: `last_ts_ip=NULL, bound_ts_ip=NULL` pada approve time. Clientapp myBCA4/5 belum pernah connect post-approval (zero bot sockets di `/api/mirror/devices`). Pattern owner-first approve: `bound_ts_ip` auto-backfill via `rdp:control_register` handler branch `index.js:1673-1686` saat clientapp pertama connect dengan rdp_ts_ip. No action needed (WAI). | 2026-12-10 |
 
 ---
 ## 4. Verification Matrix
@@ -125,12 +127,27 @@ pm2 reload telegram-bot
 ---
 ## 7. References
 
+- Commit: `655edfa` fix(dashboard): v4.9.2 — backend-only alias fallback + MySQL session tz UTC + frontend WIB formatter
 - Session memory: `[[feedback_js_timezone_arithmetic]]`, `[[project_pm2_reload_multi_target]]`
-- Prior fix: v4.9.1 `0e2a315` — timezone UTC lock scope (incomplete, lesson learned)
+- Prior fix: v4.9.1 `0e2a315` — timezone UTC lock scope (incomplete at session_tz layer, completed in v4.9.2 via pool connection handler)
 - Prior roadmap: `docs/fix_timezone_wib_consistency_2026-12-08.md`
 - Explore reports (sesi 2026-12-10): B-A1 fan-out flow, B-A2 +7h signature, brimo backend-only feasibility
 - Cross-ref infra: `../infra-tailscale/docs/mirror/MULTI-RDP-POLICY.md` (operator convention context)
 - CLAUDE.md governance: this repo's `CLAUDE.md` §8 Bug Fix MANDATE
+
+## 9. Post-Ship Lessons
+
+### Lesson L-TZ2 — mysql2 pool `timezone` option CLIENT-SIDE ONLY
+v4.9.1 asumsi pool option `timezone:'+00:00'` sufficient. Reality: option hanya mempengaruhi mysql2 client-side parsing/serialization. Server session_tz tetap default (SYSTEM). Untuk MySQL VPS dengan OS tz Asia/Jakarta, double-shift +7h bug. **Fix pattern**: `pool.on('connection', c => c.query("SET time_zone='+00:00'"))` untuk force session_tz UTC per new connection. Diingat untuk project lain dengan mysql2.
+
+### Lesson L-A1 — Dashboard socket architecture dual-plane
+Backend punya 2 socket lifecycle TERPISAH per clientapp: `botSockets` (bot engine runtime, aktif saat task dispatch) + `rdpControlSockets` (control plane IPC untuk dashboard fan-out). Dashboard fan-out EXCLUSIVELY depend control plane. Bot engine aktif ≠ control plane aktif. Pattern "operator lihat alias aktif tapi dashboard missing" = control plane gap, bukan bot engine mati. Fallback deriveDegradedAccountsFromBotSockets v4.9.2 handle gracefully.
+
+### Lesson L-A3 — RDP pending status silent filter
+`getOperatorScopeRdps` filter `status='approved'` → RDP pending TIDAK masuk fan-out list sama sekali (tidak muncul sebagai 'offline' atau 'partial'). Beda semantic dari control socket gap. Operator approve step WAJIB untuk visibility. UX improvement candidate (v4.9.3): dashboard surface pending RDP dengan bot active count sebagai actionable warning.
+
+### Lesson L-A4 — owner-first approve pattern + bound_ts_ip auto-backfill
+Owner boleh approve RDP sebelum clientapp running (pre-emptive). Saat approve, `bound_ts_ip` di-copy dari `last_ts_ip` (bisa NULL kalau belum pernah register). Saat clientapp pertama connect dengan `rdp_ts_ip`, backfill trigger (`index.js:1673-1686`): `bound_ts_ip ← rdp_ts_ip` (trust-on-first-use). Telegram reply `IP: -` untuk approved-but-never-connected = expected state.
 
 ---
 ## 8. Status Legend
