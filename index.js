@@ -3135,6 +3135,37 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
   .queue-row[data-status="PROCESSING"] .queue-age { display: none; }
   .queue-row[data-status="SUCCESS"] .queue-age,
   .queue-row[data-status="FAILED"] .queue-age { display: none; }
+
+  /* v4.10.0 Fase X: Log Realtime panel — konsisten dgn .section + .filter-bar pattern */
+  .log-filter-bar { padding: 10px 18px; }
+  .log-list {
+    display: flex; flex-direction: column;
+    max-height: 400px; overflow-y: auto;
+    background: var(--bg-input); color: var(--fg);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12px; line-height: 1.55;
+  }
+  .log-list::-webkit-scrollbar { width: 8px; }
+  .log-list::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+  .log-line {
+    display: grid;
+    grid-template-columns: 60px 150px 1fr;
+    gap: 10px;
+    padding: 3px 14px;
+    border-top: 1px solid color-mix(in oklab, var(--border) 40%, transparent);
+    align-items: baseline;
+    overflow: hidden;
+  }
+  .log-line:first-child { border-top: none; }
+  .log-ts { color: var(--fg-subtle); font-variant-numeric: tabular-nums; font-size: 11px; }
+  .log-tag { color: var(--fg-muted); font-weight: 600; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .log-msg { color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .log-line.error .log-msg { color: var(--danger); }
+  .log-line.warn .log-msg { color: var(--warning); }
+  .log-line.success .log-msg { color: var(--success); }
+  .log-empty { padding: 32px 20px; text-align: center; color: var(--fg-subtle); font-size: 12px; font-style: italic; }
+  #log-pause.active { background: var(--warning-bg); color: var(--warning); border-color: color-mix(in oklab, var(--warning) 40%, transparent); }
+
   .empty { padding: 40px 20px; text-align: center; color: var(--fg-subtle); font-size: 13px; }
   .empty .emoji { font-size: 28px; opacity: 0.5; display: block; margin-bottom: 10px; }
 
@@ -3386,6 +3417,12 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     /* Date range bar — labels wrap jadi dua baris */
     #date-range-bar label { flex: 1 1 100%; justify-content: space-between; }
     #date-range-bar input[type="date"] { flex: 1; min-width: 0; }
+    /* v4.10.0 Fase X: Log panel mobile — compact + hide tag column */
+    .log-list { max-height: 250px; font-size: 11px; }
+    .log-line { grid-template-columns: 54px 1fr; gap: 8px; padding: 2px 12px; }
+    .log-line .log-tag { display: none; }
+    .log-filter-bar { padding: 8px 14px; gap: 6px; }
+    .log-filter-bar .filter-select { flex: 1 1 100%; min-width: 0; }
   }
   @media (max-width: 380px) {
     .stats-grid { grid-template-columns: 1fr; }
@@ -3658,6 +3695,35 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
           <button class="pill" type="button" id="btn-prev-page" onclick="changePage(-1)" disabled>‹ Prev</button>
           <button class="pill" type="button" id="btn-next-page" onclick="changePage(1)" disabled>Next ›</button>
         </div>
+      </div>
+    </section>
+
+    <!-- v4.10.0 Fase X: Log Realtime panel (relocation Opsi A dari mirror-proxy) -->
+    <section class="section log-panel" id="log-panel-section">
+      <div class="section-header">
+        <h3>Log Realtime <span class="count-chip" id="log-count">0</span></h3>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button class="pill" type="button" id="log-pause" title="Pause auto-scroll">⏸ Pause</button>
+          <button class="pill" type="button" id="log-clear" title="Clear log buffer">🗑 Clear</button>
+        </div>
+      </div>
+      <div class="filter-bar log-filter-bar">
+        <div class="search-box">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+          <input type="text" id="log-search" placeholder="Cari di log…">
+        </div>
+        <select class="filter-select" id="log-filter-app"><option value="all">Semua app</option></select>
+        <select class="filter-select" id="log-filter-alias"><option value="all">Semua alias</option></select>
+        <select class="filter-select" id="log-filter-level">
+          <option value="all">Semua level</option>
+          <option value="info">Info</option>
+          <option value="warn">Warn</option>
+          <option value="error">Error</option>
+          <option value="success">Success</option>
+        </select>
+      </div>
+      <div class="log-list" id="log-list">
+        <div class="log-empty">Menunggu log…</div>
       </div>
     </section>
   </main>
@@ -4673,6 +4739,160 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     window.location.href = '/logout';
   }
 
+  // =========================================================
+  // v4.10.0 Fase X: Log Viewer Panel (relocation Opsi A dari mirror-proxy)
+  // Consume event 'log:fanout' (sudah di-broadcast di socket.on('bot:log')
+  // handler index.js:1840+ sejak v4.9.3-S1). Ring buffer client 300 lines,
+  // 4-axis filter (search + app + alias + level), pause/clear, color-code.
+  // =========================================================
+  const MAX_LOG_LINES_CLIENT = 300;
+  let logBuffer = [];
+  let logPaused = false;
+  let logFilterApp = 'all';
+  let logFilterAlias = 'all';
+  let logFilterLevel = 'all';
+  let logSearchText = '';
+  let logFilterDebounce = null;
+  const logAliasSet = new Set();
+  const logAppSet = new Set();
+
+  function appendLog(line) {
+    logBuffer.push(line);
+    if (logBuffer.length > MAX_LOG_LINES_CLIENT) {
+      logBuffer.splice(0, logBuffer.length - MAX_LOG_LINES_CLIENT);
+    }
+    if (line.app_source && !logAppSet.has(line.app_source)) {
+      logAppSet.add(line.app_source);
+      updateLogAppOptions();
+    }
+    if (line.alias && !logAliasSet.has(line.alias)) {
+      logAliasSet.add(line.alias);
+      updateLogAliasOptions();
+    }
+    updateLogCount();
+  }
+
+  function passLogFilter(line) {
+    if (logFilterApp !== 'all' && line.app_source !== logFilterApp) return false;
+    if (logFilterAlias !== 'all' && line.alias !== logFilterAlias) return false;
+    if (logFilterLevel !== 'all' && (line.level || 'info').toLowerCase() !== logFilterLevel) return false;
+    if (logSearchText) {
+      const needle = logSearchText.toLowerCase();
+      const hay = (line.msg || '').toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  }
+
+  function formatLogLine(line) {
+    const lvl = (line.level || 'info').toLowerCase();
+    const cls = ['error', 'warn', 'success', 'info'].includes(lvl) ? lvl : 'info';
+    const ts = (line.ts || '').slice(11, 19);
+    const app = line.app_source || '?';
+    const alias = line.alias || '?';
+    return '<div class="log-line ' + cls + '">'
+      + '<span class="log-ts">' + escapeHtml(ts) + '</span>'
+      + '<span class="log-tag">' + escapeHtml(app) + ':' + escapeHtml(alias) + '</span>'
+      + '<span class="log-msg">' + escapeHtml(line.msg || '') + '</span>'
+      + '</div>';
+  }
+
+  function applyLogFilters() {
+    const container = el('log-list');
+    if (!container) return;
+    const filtered = logBuffer.filter(passLogFilter);
+    if (!filtered.length) {
+      container.innerHTML = '<div class="log-empty">Tidak ada log sesuai filter.</div>';
+      return;
+    }
+    container.innerHTML = filtered.map(formatLogLine).join('');
+    if (!logPaused) container.scrollTop = container.scrollHeight;
+  }
+
+  function appendLogLineDom(line) {
+    const container = el('log-list');
+    if (!container) return;
+    const empty = container.querySelector('.log-empty');
+    if (empty) empty.remove();
+    container.insertAdjacentHTML('beforeend', formatLogLine(line));
+    while (container.children.length > MAX_LOG_LINES_CLIENT) {
+      container.firstElementChild.remove();
+    }
+    if (!logPaused) container.scrollTop = container.scrollHeight;
+  }
+
+  function updateLogAppOptions() {
+    const sel = el('log-filter-app');
+    if (!sel) return;
+    const current = sel.value;
+    const apps = Array.from(logAppSet).sort();
+    sel.innerHTML = '<option value="all">Semua app</option>'
+      + apps.map(a => '<option value="' + escapeHtml(a) + '">' + escapeHtml(a) + '</option>').join('');
+    sel.value = (current === 'all' || apps.includes(current)) ? current : 'all';
+  }
+
+  function updateLogAliasOptions() {
+    const sel = el('log-filter-alias');
+    if (!sel) return;
+    const current = sel.value;
+    const aliases = Array.from(logAliasSet).sort();
+    sel.innerHTML = '<option value="all">Semua alias</option>'
+      + aliases.map(a => '<option value="' + escapeHtml(a) + '">' + escapeHtml(a) + '</option>').join('');
+    sel.value = (current === 'all' || aliases.includes(current)) ? current : 'all';
+  }
+
+  function updateLogCount() {
+    const chip = el('log-count');
+    if (chip) chip.textContent = String(logBuffer.length);
+  }
+
+  function handleLogFanout(line) {
+    if (!line || typeof line !== 'object') return;
+    appendLog(line);
+    if (logPaused) return;
+    if (passLogFilter(line)) appendLogLineDom(line);
+  }
+
+  function togglePauseLog() {
+    logPaused = !logPaused;
+    const btn = el('log-pause');
+    if (btn) {
+      btn.textContent = logPaused ? '▶ Resume' : '⏸ Pause';
+      btn.classList.toggle('active', logPaused);
+    }
+    if (!logPaused) applyLogFilters();
+  }
+
+  function clearLogBuffer() {
+    logBuffer = [];
+    logAliasSet.clear();
+    logAppSet.clear();
+    updateLogAppOptions();
+    updateLogAliasOptions();
+    updateLogCount();
+    const container = el('log-list');
+    if (container) container.innerHTML = '<div class="log-empty">Buffer dikosongkan. Menunggu log baru…</div>';
+  }
+
+  function onLogSearchChange(ev) {
+    logSearchText = (ev.target.value || '').trim();
+    clearTimeout(logFilterDebounce);
+    logFilterDebounce = setTimeout(applyLogFilters, 200);
+  }
+  function onLogFilterAppChange(ev) { logFilterApp = ev.target.value; applyLogFilters(); }
+  function onLogFilterAliasChange(ev) { logFilterAlias = ev.target.value; applyLogFilters(); }
+  function onLogFilterLevelChange(ev) { logFilterLevel = ev.target.value; applyLogFilters(); }
+
+  function initLogViewer() {
+    const s = el('log-search'); if (s) s.addEventListener('input', onLogSearchChange);
+    const a = el('log-filter-app'); if (a) a.addEventListener('change', onLogFilterAppChange);
+    const al = el('log-filter-alias'); if (al) al.addEventListener('change', onLogFilterAliasChange);
+    const l = el('log-filter-level'); if (l) l.addEventListener('change', onLogFilterLevelChange);
+    const p = el('log-pause'); if (p) p.addEventListener('click', togglePauseLog);
+    const c = el('log-clear'); if (c) c.addEventListener('click', clearLogBuffer);
+    updateLogCount();
+  }
+
   // ------- Socket -------
   function setupSocket() {
     socket = io({ transports: ['websocket', 'polling'] });
@@ -4705,6 +4925,8 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
       if (data.success) showToast('success', \`🛡️ Auto-register: \${data.auth_id.slice(0, 25)}…\`);
       else showToast('danger', \`🛡️ Auto-register gagal: \${data.message}\`);
     });
+    // v4.10.0 Fase X: Log Realtime subscriber (relocation Opsi A)
+    socket.on('log:fanout', handleLogFanout);
   }
 
   // ------- Tailscale Auto-Accept + Pending Register -------
@@ -4883,6 +5105,7 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
   loadAutoAcceptStatus();
   loadAutoApproveStatus();
   setupSocket();
+  initLogViewer(); // v4.10.0 Fase X
 
   // Session time display
   const startAt = new Date();
