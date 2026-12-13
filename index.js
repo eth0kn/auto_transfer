@@ -5202,6 +5202,16 @@ function buildLineDiv(line) {
   return div;
 }
 
+// v4.10.3: auto-scroll helper — rAF-batched + double-tick untuk cover layout
+// re-flow setelah appendChild / re-attach ke DOM (grid.innerHTML wipe case).
+function scrollToBottom(container) {
+  if (!container) return;
+  requestAnimationFrame(() => {
+    container.scrollTop = container.scrollHeight;
+    requestAnimationFrame(() => { container.scrollTop = container.scrollHeight; });
+  });
+}
+
 function appendLine(line) {
   if (!line || !line.alias || !line.app_source) return;
   const key = line.app_source + ':' + line.alias;
@@ -5236,7 +5246,7 @@ function appendLineToTile(tile, line) {
   while (term.children.length > MAX_LINES_PER_ALIAS) {
     term.firstElementChild.remove();
   }
-  term.scrollTop = term.scrollHeight;
+  scrollToBottom(term);
   tile.setAttribute('data-status', 'active');
   const dot = tile.querySelector('.dot');
   if (dot) dot.setAttribute('data-status', 'active');
@@ -5249,7 +5259,7 @@ function appendLineToModal(line) {
   while (term.children.length > MAX_LINES_PER_ALIAS) {
     term.firstElementChild.remove();
   }
-  term.scrollTop = term.scrollHeight;
+  scrollToBottom(term);
 }
 
 function getFiltered() {
@@ -5296,7 +5306,7 @@ function renderTile(buf, now) {
     + '<div class="tile-term"></div>';
   const term = t.querySelector('.tile-term');
   for (const line of buf.lines) term.appendChild(buildLineDiv(line));
-  requestAnimationFrame(() => { term.scrollTop = term.scrollHeight; });
+  scrollToBottom(term);
   t.querySelector('.maximize').onclick = (ev) => { ev.stopPropagation(); openModal(key); };
   return t;
 }
@@ -5344,6 +5354,7 @@ function renderPage() {
   for (const b of pageItems) {
     const key = b.app + ':' + b.alias;
     let t = tileEls.get(key);
+    const reattach = !!t;
     if (!t) {
       t = renderTile(b, now);
       tileEls.set(key, t);
@@ -5351,6 +5362,13 @@ function renderPage() {
       updateTileStatus(t, b, now);
     }
     grid.appendChild(t);
+    // v4.10.3: restore scroll-to-bottom on existing tile re-attach
+    // (grid.innerHTML wipe above detaches .tile-term, scroll state can drop
+    // after DOM re-insertion). renderTile() already scrolls for new tiles.
+    if (reattach) {
+      const term = t.querySelector('.tile-term');
+      if (term) scrollToBottom(term);
+    }
   }
 
   const pag = el('pagination');
@@ -5377,7 +5395,7 @@ function openModal(key) {
   const term = el('modal-term');
   term.innerHTML = '';
   for (const line of buf.lines) term.appendChild(buildLineDiv(line));
-  requestAnimationFrame(() => { term.scrollTop = term.scrollHeight; });
+  scrollToBottom(term);
   el('modal').classList.add('open');
 }
 
