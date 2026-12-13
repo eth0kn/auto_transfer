@@ -1373,6 +1373,9 @@ app.get('/api/mirror/devices', (req, res) => {
 // ==========================================================
 app.get(['/', '/dashboard', '/history'], requireAuth, (req, res) => res.send(getUnifiedHtmlUI()));
 
+// v4.10.2 Fase Z2: Terminal Grid Page (D1 3×N tile per-bot) — replace Fase X panel bawah dashboard
+app.get('/terminal', requireAuth, (req, res) => res.send(getTerminalGridUI()));
+
 app.get('/login', (req, res) => res.send(getLoginUI()));
 
 // ==========================================================
@@ -3141,36 +3144,6 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
   .queue-row[data-status="SUCCESS"] .queue-age,
   .queue-row[data-status="FAILED"] .queue-age { display: none; }
 
-  /* v4.10.0 Fase X: Log Realtime panel — konsisten dgn .section + .filter-bar pattern */
-  .log-filter-bar { padding: 10px 18px; }
-  .log-list {
-    display: flex; flex-direction: column;
-    max-height: 400px; overflow-y: auto;
-    background: var(--bg-input); color: var(--fg);
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 12px; line-height: 1.55;
-  }
-  .log-list::-webkit-scrollbar { width: 8px; }
-  .log-list::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
-  .log-line {
-    display: grid;
-    grid-template-columns: 60px 150px 1fr;
-    gap: 10px;
-    padding: 3px 14px;
-    border-top: 1px solid color-mix(in oklab, var(--border) 40%, transparent);
-    align-items: baseline;
-    overflow: hidden;
-  }
-  .log-line:first-child { border-top: none; }
-  .log-ts { color: var(--fg-subtle); font-variant-numeric: tabular-nums; font-size: 11px; }
-  .log-tag { color: var(--fg-muted); font-weight: 600; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .log-msg { color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .log-line.error .log-msg { color: var(--danger); }
-  .log-line.warn .log-msg { color: var(--warning); }
-  .log-line.success .log-msg { color: var(--success); }
-  .log-empty { padding: 32px 20px; text-align: center; color: var(--fg-subtle); font-size: 12px; font-style: italic; }
-  #log-pause.active { background: var(--warning-bg); color: var(--warning); border-color: color-mix(in oklab, var(--warning) 40%, transparent); }
-
   .empty { padding: 40px 20px; text-align: center; color: var(--fg-subtle); font-size: 13px; }
   .empty .emoji { font-size: 28px; opacity: 0.5; display: block; margin-bottom: 10px; }
 
@@ -3422,12 +3395,6 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     /* Date range bar — labels wrap jadi dua baris */
     #date-range-bar label { flex: 1 1 100%; justify-content: space-between; }
     #date-range-bar input[type="date"] { flex: 1; min-width: 0; }
-    /* v4.10.0 Fase X: Log panel mobile — compact + hide tag column */
-    .log-list { max-height: 250px; font-size: 11px; }
-    .log-line { grid-template-columns: 54px 1fr; gap: 8px; padding: 2px 12px; }
-    .log-line .log-tag { display: none; }
-    .log-filter-bar { padding: 8px 14px; gap: 6px; }
-    .log-filter-bar .filter-select { flex: 1 1 100%; min-width: 0; }
   }
   @media (max-width: 380px) {
     .stats-grid { grid-template-columns: 1fr; }
@@ -3490,6 +3457,9 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
         <div class="subtitle">Kelola validasi transfer BRImo, myBCA, dan SeaBank di satu tempat</div>
       </div>
       <div class="header-actions">
+        <a class="icon-btn" href="/terminal" title="Terminal — realtime log grid per-bot" style="text-decoration:none; display:inline-flex; align-items:center; justify-content:center;">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        </a>
         <button class="icon-btn" onclick="toggleTheme()" title="Toggle theme">
           <svg id="theme-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
         </button>
@@ -3703,34 +3673,6 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
       </div>
     </section>
 
-    <!-- v4.10.0 Fase X: Log Realtime panel (relocation Opsi A dari mirror-proxy) -->
-    <section class="section log-panel" id="log-panel-section">
-      <div class="section-header">
-        <h3>Log Realtime <span class="count-chip" id="log-count">0</span></h3>
-        <div style="display:flex;gap:6px;align-items:center;">
-          <button class="pill" type="button" id="log-pause" title="Pause auto-scroll">⏸ Pause</button>
-          <button class="pill" type="button" id="log-clear" title="Clear log buffer">🗑 Clear</button>
-        </div>
-      </div>
-      <div class="filter-bar log-filter-bar">
-        <div class="search-box">
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
-          <input type="text" id="log-search" placeholder="Cari di log…">
-        </div>
-        <select class="filter-select" id="log-filter-app"><option value="all">Semua app</option></select>
-        <select class="filter-select" id="log-filter-alias"><option value="all">Semua alias</option></select>
-        <select class="filter-select" id="log-filter-level">
-          <option value="all">Semua level</option>
-          <option value="info">Info</option>
-          <option value="warn">Warn</option>
-          <option value="error">Error</option>
-          <option value="success">Success</option>
-        </select>
-      </div>
-      <div class="log-list" id="log-list">
-        <div class="log-empty">Menunggu log…</div>
-      </div>
-    </section>
   </main>
 </div>
 
@@ -4744,160 +4686,6 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     window.location.href = '/logout';
   }
 
-  // =========================================================
-  // v4.10.0 Fase X: Log Viewer Panel (relocation Opsi A dari mirror-proxy)
-  // Consume event 'log:fanout' (sudah di-broadcast di socket.on('bot:log')
-  // handler index.js:1840+ sejak v4.9.3-S1). Ring buffer client 300 lines,
-  // 4-axis filter (search + app + alias + level), pause/clear, color-code.
-  // =========================================================
-  const MAX_LOG_LINES_CLIENT = 300;
-  let logBuffer = [];
-  let logPaused = false;
-  let logFilterApp = 'all';
-  let logFilterAlias = 'all';
-  let logFilterLevel = 'all';
-  let logSearchText = '';
-  let logFilterDebounce = null;
-  const logAliasSet = new Set();
-  const logAppSet = new Set();
-
-  function appendLog(line) {
-    logBuffer.push(line);
-    if (logBuffer.length > MAX_LOG_LINES_CLIENT) {
-      logBuffer.splice(0, logBuffer.length - MAX_LOG_LINES_CLIENT);
-    }
-    if (line.app_source && !logAppSet.has(line.app_source)) {
-      logAppSet.add(line.app_source);
-      updateLogAppOptions();
-    }
-    if (line.alias && !logAliasSet.has(line.alias)) {
-      logAliasSet.add(line.alias);
-      updateLogAliasOptions();
-    }
-    updateLogCount();
-  }
-
-  function passLogFilter(line) {
-    if (logFilterApp !== 'all' && line.app_source !== logFilterApp) return false;
-    if (logFilterAlias !== 'all' && line.alias !== logFilterAlias) return false;
-    if (logFilterLevel !== 'all' && (line.level || 'info').toLowerCase() !== logFilterLevel) return false;
-    if (logSearchText) {
-      const needle = logSearchText.toLowerCase();
-      const hay = (line.msg || '').toLowerCase();
-      if (!hay.includes(needle)) return false;
-    }
-    return true;
-  }
-
-  function formatLogLine(line) {
-    const lvl = (line.level || 'info').toLowerCase();
-    const cls = ['error', 'warn', 'success', 'info'].includes(lvl) ? lvl : 'info';
-    const ts = (line.ts || '').slice(11, 19);
-    const app = line.app_source || '?';
-    const alias = line.alias || '?';
-    return '<div class="log-line ' + cls + '">'
-      + '<span class="log-ts">' + escapeHtml(ts) + '</span>'
-      + '<span class="log-tag">' + escapeHtml(app) + ':' + escapeHtml(alias) + '</span>'
-      + '<span class="log-msg">' + escapeHtml(line.msg || '') + '</span>'
-      + '</div>';
-  }
-
-  function applyLogFilters() {
-    const container = el('log-list');
-    if (!container) return;
-    const filtered = logBuffer.filter(passLogFilter);
-    if (!filtered.length) {
-      container.innerHTML = '<div class="log-empty">Tidak ada log sesuai filter.</div>';
-      return;
-    }
-    container.innerHTML = filtered.map(formatLogLine).join('');
-    if (!logPaused) container.scrollTop = container.scrollHeight;
-  }
-
-  function appendLogLineDom(line) {
-    const container = el('log-list');
-    if (!container) return;
-    const empty = container.querySelector('.log-empty');
-    if (empty) empty.remove();
-    container.insertAdjacentHTML('beforeend', formatLogLine(line));
-    while (container.children.length > MAX_LOG_LINES_CLIENT) {
-      container.firstElementChild.remove();
-    }
-    if (!logPaused) container.scrollTop = container.scrollHeight;
-  }
-
-  function updateLogAppOptions() {
-    const sel = el('log-filter-app');
-    if (!sel) return;
-    const current = sel.value;
-    const apps = Array.from(logAppSet).sort();
-    sel.innerHTML = '<option value="all">Semua app</option>'
-      + apps.map(a => '<option value="' + escapeHtml(a) + '">' + escapeHtml(a) + '</option>').join('');
-    sel.value = (current === 'all' || apps.includes(current)) ? current : 'all';
-  }
-
-  function updateLogAliasOptions() {
-    const sel = el('log-filter-alias');
-    if (!sel) return;
-    const current = sel.value;
-    const aliases = Array.from(logAliasSet).sort();
-    sel.innerHTML = '<option value="all">Semua alias</option>'
-      + aliases.map(a => '<option value="' + escapeHtml(a) + '">' + escapeHtml(a) + '</option>').join('');
-    sel.value = (current === 'all' || aliases.includes(current)) ? current : 'all';
-  }
-
-  function updateLogCount() {
-    const chip = el('log-count');
-    if (chip) chip.textContent = String(logBuffer.length);
-  }
-
-  function handleLogFanout(line) {
-    if (!line || typeof line !== 'object') return;
-    appendLog(line);
-    if (logPaused) return;
-    if (passLogFilter(line)) appendLogLineDom(line);
-  }
-
-  function togglePauseLog() {
-    logPaused = !logPaused;
-    const btn = el('log-pause');
-    if (btn) {
-      btn.textContent = logPaused ? '▶ Resume' : '⏸ Pause';
-      btn.classList.toggle('active', logPaused);
-    }
-    if (!logPaused) applyLogFilters();
-  }
-
-  function clearLogBuffer() {
-    logBuffer = [];
-    logAliasSet.clear();
-    logAppSet.clear();
-    updateLogAppOptions();
-    updateLogAliasOptions();
-    updateLogCount();
-    const container = el('log-list');
-    if (container) container.innerHTML = '<div class="log-empty">Buffer dikosongkan. Menunggu log baru…</div>';
-  }
-
-  function onLogSearchChange(ev) {
-    logSearchText = (ev.target.value || '').trim();
-    clearTimeout(logFilterDebounce);
-    logFilterDebounce = setTimeout(applyLogFilters, 200);
-  }
-  function onLogFilterAppChange(ev) { logFilterApp = ev.target.value; applyLogFilters(); }
-  function onLogFilterAliasChange(ev) { logFilterAlias = ev.target.value; applyLogFilters(); }
-  function onLogFilterLevelChange(ev) { logFilterLevel = ev.target.value; applyLogFilters(); }
-
-  function initLogViewer() {
-    const s = el('log-search'); if (s) s.addEventListener('input', onLogSearchChange);
-    const a = el('log-filter-app'); if (a) a.addEventListener('change', onLogFilterAppChange);
-    const al = el('log-filter-alias'); if (al) al.addEventListener('change', onLogFilterAliasChange);
-    const l = el('log-filter-level'); if (l) l.addEventListener('change', onLogFilterLevelChange);
-    const p = el('log-pause'); if (p) p.addEventListener('click', togglePauseLog);
-    const c = el('log-clear'); if (c) c.addEventListener('click', clearLogBuffer);
-    updateLogCount();
-  }
-
   // ------- Socket -------
   function setupSocket() {
     socket = io({ transports: ['websocket', 'polling'] });
@@ -4930,8 +4718,6 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
       if (data.success) showToast('success', \`🛡️ Auto-register: \${data.auth_id.slice(0, 25)}…\`);
       else showToast('danger', \`🛡️ Auto-register gagal: \${data.message}\`);
     });
-    // v4.10.0 Fase X: Log Realtime subscriber (relocation Opsi A)
-    socket.on('log:fanout', handleLogFanout);
   }
 
   // ------- Tailscale Auto-Accept + Pending Register -------
@@ -5110,7 +4896,6 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
   loadAutoAcceptStatus();
   loadAutoApproveStatus();
   setupSocket();
-  initLogViewer(); // v4.10.0 Fase X
 
   // Session time display
   const startAt = new Date();
@@ -5118,3 +4903,557 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
 </script>
 </body>
 </html>`;
+
+// =========================================================
+// v4.10.2 Fase Z2: Terminal Grid Page — /terminal route
+// Standalone HTML, D1 Grid 3×N tile per-bot (replace Fase X panel bawah dashboard).
+// Consume event 'log:fanout' (sudah di-broadcast backend socket.on('bot:log') di
+// index.js sejak v4.9.3-S1 + fix effectiveAlias v4.10.1). Per-alias buffer Map,
+// pagination 12/page, filter app+search, status dot (active<30s/idle<5min/stale),
+// maximize modal single-tile fullscreen.
+// =========================================================
+function getTerminalGridUI() {
+    return `<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Terminal Logs · Transfer Center</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script src="/socket.io/socket.io.js"></script>
+<style>
+:root {
+  --bg: #0a0f19;
+  --bg-elev: #111827;
+  --bg-input: #1f2937;
+  --bg-tile: #0f172a;
+  --bg-term: #050a14;
+  --border: #334155;
+  --border-strong: #475569;
+  --fg: #e2e8f0;
+  --fg-muted: #94a3b8;
+  --fg-subtle: #64748b;
+  --accent: #60a5fa;
+  --success: #4ade80;
+  --warning: #fcd34d;
+  --danger: #f87171;
+  --radius: 10px;
+  --radius-sm: 6px;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); font-family: 'Inter', -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 13px; }
+.mono { font-family: 'JetBrains Mono', Menlo, Consolas, monospace; }
+
+header {
+  position: sticky; top: 0; z-index: 10;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border);
+  padding: 12px 20px;
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+}
+header .back {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 7px 11px; background: var(--bg-input); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); color: var(--fg); text-decoration: none; font-size: 12px; font-weight: 600;
+}
+header .back:hover { background: var(--border); }
+header .brand { display: flex; align-items: center; gap: 10px; }
+header .brand-mark {
+  width: 28px; height: 28px; background: var(--accent); color: #0a0f19;
+  border-radius: 7px; display: grid; place-items: center; font-weight: 800; font-size: 12px;
+}
+header .brand .title { font-size: 14px; font-weight: 700; }
+header .brand .sub { font-size: 11px; color: var(--fg-muted); font-weight: 400; }
+
+.filter-bar { display: flex; align-items: center; gap: 8px; flex: 1; flex-wrap: wrap; }
+.search-box { position: relative; }
+.search-box input {
+  padding: 7px 10px 7px 30px; background: var(--bg-input); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); color: var(--fg); font-size: 12px; outline: none; min-width: 200px; font-family: inherit;
+}
+.search-box input:focus { border-color: var(--accent); }
+.search-box .sicon { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: var(--fg-subtle); }
+.chip {
+  padding: 6px 12px; background: var(--bg-input); color: var(--fg); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); cursor: pointer; font-size: 12px; font-weight: 600; font-family: inherit;
+}
+.chip.active { background: var(--accent); color: #0a0f19; border-color: var(--accent); }
+.chip:hover:not(.active) { background: var(--border); }
+.status-pill {
+  padding: 5px 11px; background: var(--bg-input); border: 1px solid var(--border);
+  border-radius: 999px; font-size: 11px; color: var(--fg-muted); font-weight: 600;
+}
+
+main { padding: 16px 20px; }
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+@media (max-width: 1200px) { .grid { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 720px)  { .grid { grid-template-columns: 1fr; } }
+
+.tile {
+  background: var(--bg-tile); border: 1px solid var(--border); border-radius: var(--radius);
+  overflow: hidden; display: flex; flex-direction: column; min-height: 260px; position: relative;
+  transition: border-color .15s;
+}
+.tile:hover { border-color: var(--border-strong); }
+.tile[data-status="active"] { border-color: var(--success); box-shadow: 0 0 0 1px rgba(74, 222, 128, 0.25); }
+.tile[data-status="idle"] { border-color: var(--warning); }
+.tile[data-status="stale"] { border-color: var(--danger); opacity: 0.85; }
+
+.tile-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 8px 10px; background: var(--bg-elev);
+  border-bottom: 1px solid var(--border); font-size: 12px;
+}
+.tile-header .alias-group { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+.tile-header .dot {
+  width: 8px; height: 8px; border-radius: 50%; background: var(--fg-subtle); flex-shrink: 0;
+  transition: background .2s, box-shadow .2s;
+}
+.tile-header .dot[data-status="active"] { background: var(--success); box-shadow: 0 0 6px rgba(74, 222, 128, 0.6); }
+.tile-header .dot[data-status="idle"] { background: var(--warning); }
+.tile-header .dot[data-status="stale"] { background: var(--danger); }
+.tile-header .alias { font-weight: 700; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile-header .app-badge {
+  padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; text-transform: uppercase;
+  background: rgba(96, 165, 250, 0.15); color: var(--accent); border: 1px solid rgba(96, 165, 250, 0.3);
+}
+.tile-header .app-badge[data-app="mybca"] { background: rgba(168, 85, 247, 0.15); color: #c084fc; border-color: rgba(168, 85, 247, 0.3); }
+.tile-header .app-badge[data-app="seabank"] { background: rgba(251, 146, 60, 0.15); color: #fdba74; border-color: rgba(251, 146, 60, 0.3); }
+.tile-header .rdp { font-size: 10px; color: var(--fg-subtle); font-family: 'JetBrains Mono', monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 90px; }
+.tile-header .maximize {
+  background: transparent; border: 1px solid var(--border); color: var(--fg-muted);
+  padding: 2px 7px; border-radius: 4px; font-size: 11px; cursor: pointer; font-family: inherit; flex-shrink: 0;
+}
+.tile-header .maximize:hover { background: var(--border); color: var(--fg); }
+
+.tile-term {
+  flex: 1; background: var(--bg-term); padding: 8px 10px; overflow-y: auto;
+  font-family: 'JetBrains Mono', Menlo, Consolas, monospace;
+  font-size: 11px; line-height: 1.5; color: var(--fg);
+  max-height: 220px; min-height: 180px;
+}
+.tile-term::-webkit-scrollbar { width: 6px; }
+.tile-term::-webkit-scrollbar-track { background: var(--bg-term); }
+.tile-term::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+.tile-term::-webkit-scrollbar-thumb:hover { background: var(--border-strong); }
+
+.term-line { white-space: pre-wrap; word-break: break-word; margin-bottom: 1px; }
+.term-line .ts { color: var(--fg-subtle); margin-right: 5px; }
+.term-line.success { color: var(--success); }
+.term-line.warn    { color: var(--warning); }
+.term-line.error   { color: var(--danger); }
+.term-line.info    { color: var(--fg); }
+
+.empty-state {
+  grid-column: 1 / -1;
+  text-align: center; padding: 60px 20px; color: var(--fg-muted);
+  border: 1px dashed var(--border); border-radius: var(--radius);
+}
+
+.pagination {
+  display: flex; justify-content: center; align-items: center; gap: 10px;
+  padding: 16px; font-size: 13px;
+}
+.pagination button {
+  padding: 7px 14px; background: var(--bg-input); border: 1px solid var(--border);
+  color: var(--fg); border-radius: var(--radius-sm); cursor: pointer; font-weight: 600; font-family: inherit;
+}
+.pagination button:disabled { opacity: .4; cursor: not-allowed; }
+.pagination button:hover:not(:disabled) { background: var(--border); }
+.pagination .info { color: var(--fg-muted); min-width: 140px; text-align: center; }
+
+.modal-backdrop {
+  position: fixed; inset: 0; background: rgba(5, 10, 20, 0.85); z-index: 100;
+  display: none; align-items: center; justify-content: center; padding: 30px;
+}
+.modal-backdrop.open { display: flex; }
+.modal-tile {
+  width: 100%; max-width: 1100px; max-height: 92vh;
+  background: var(--bg-tile); border: 1px solid var(--border-strong); border-radius: var(--radius);
+  overflow: hidden; display: flex; flex-direction: column;
+}
+.modal-tile .tile-term { max-height: none; flex: 1; font-size: 13px; line-height: 1.6; }
+.modal-tile .tile-header { padding: 12px 16px; }
+.close-modal {
+  background: var(--danger); color: #0a0f19; border: none;
+  padding: 4px 10px; border-radius: 4px; font-size: 11px; cursor: pointer; font-weight: 700; font-family: inherit;
+}
+.close-modal:hover { opacity: 0.85; }
+
+.conn-status {
+  position: fixed; bottom: 13px; right: 20px; z-index: 50;
+  display: flex; align-items: center; gap: 6px;
+  padding: 4px 10px; border-radius: 999px;
+  background: var(--bg-input); border: 1px solid var(--border);
+  font-size: 11px; color: var(--fg-muted); font-weight: 600;
+}
+.conn-status .conn-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--danger); }
+.conn-status.online .conn-dot { background: var(--success); box-shadow: 0 0 5px rgba(74, 222, 128, 0.6); }
+
+@media (max-width: 500px) {
+  header { padding: 10px 14px; gap: 10px; }
+  main { padding: 12px 14px; }
+  .search-box input { min-width: 140px; font-size: 16px; }
+  .chip { padding: 5px 10px; font-size: 11px; }
+  .tile-term { font-size: 10px; max-height: 200px; min-height: 160px; }
+  .modal-backdrop { padding: 10px; }
+}
+</style>
+</head>
+<body>
+
+<header>
+  <a class="back" href="/" title="Back ke dashboard">
+    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="15 18 9 12 15 6"/></svg>
+    Back
+  </a>
+  <div class="brand">
+    <div class="brand-mark">TG</div>
+    <div>
+      <div class="title">Terminal Logs <span class="sub" id="brand-sub">— menunggu bot…</span></div>
+    </div>
+  </div>
+  <div class="filter-bar">
+    <div class="search-box">
+      <span class="sicon"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></span>
+      <input type="text" id="search-input" placeholder="Search alias / msg…">
+    </div>
+    <button class="chip active" data-filter="all" onclick="setFilter('all')">All</button>
+    <button class="chip" data-filter="brimo" onclick="setFilter('brimo')">BRImo</button>
+    <button class="chip" data-filter="mybca" onclick="setFilter('mybca')">myBCA</button>
+    <button class="chip" data-filter="seabank" onclick="setFilter('seabank')">SeaBank</button>
+    <span class="status-pill" id="status-pill">— tile</span>
+  </div>
+</header>
+
+<main>
+  <div class="grid" id="grid">
+    <div class="empty-state" id="empty-state">Belum ada log masuk.<br>Tile akan muncul saat bot pertama kirim log.</div>
+  </div>
+  <div class="pagination" id="pagination" style="display:none;">
+    <button id="prev-btn" onclick="prevPage()">← Prev</button>
+    <span class="info" id="page-info">—</span>
+    <button id="next-btn" onclick="nextPage()">Next →</button>
+  </div>
+</main>
+
+<div class="modal-backdrop" id="modal" onclick="onModalBackdrop(event)">
+  <div class="modal-tile">
+    <div class="tile-header">
+      <div class="alias-group">
+        <span class="dot" id="modal-dot"></span>
+        <span class="alias" id="modal-alias">—</span>
+        <span class="app-badge" id="modal-app">—</span>
+        <span class="rdp" id="modal-rdp">—</span>
+      </div>
+      <button class="close-modal" onclick="closeModal()">✕ Close</button>
+    </div>
+    <div class="tile-term" id="modal-term"></div>
+  </div>
+</div>
+
+<div class="conn-status" id="conn-status">
+  <span class="conn-dot"></span>
+  <span id="conn-label">Connecting…</span>
+</div>
+
+<script>
+const MAX_LINES_PER_ALIAS = 300;
+const PER_PAGE = 12;
+const DOT_ACTIVE_MS = 30 * 1000;
+const DOT_IDLE_MS = 5 * 60 * 1000;
+
+// perAliasBuffers: key "APP:ALIAS" → { app, alias, rdp, lines[], lastAt }
+const perAliasBuffers = new Map();
+const tileEls = new Map();
+let currentFilter = 'all';
+let currentPage = 0;
+let currentSearch = '';
+let searchDebounce = null;
+let modalKey = null;
+
+function el(id) { return document.getElementById(id); }
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  }[c]));
+}
+
+function formatTs(iso) {
+  if (!iso) return '--.--.--';
+  return String(iso).slice(11, 19).replace(/:/g, '.');
+}
+
+function levelClass(lvl) {
+  const l = String(lvl || 'info').toLowerCase();
+  return ['success', 'warn', 'error', 'info'].includes(l) ? l : 'info';
+}
+
+function statusDotClass(ageMs) {
+  if (ageMs < DOT_ACTIVE_MS) return 'active';
+  if (ageMs < DOT_IDLE_MS) return 'idle';
+  return 'stale';
+}
+
+function buildLineDiv(line) {
+  const div = document.createElement('div');
+  div.className = 'term-line ' + levelClass(line.level);
+  div.innerHTML = '<span class="ts">[' + escapeHtml(formatTs(line.ts)) + ']</span>' + escapeHtml(line.msg || '');
+  return div;
+}
+
+function appendLine(line) {
+  if (!line || !line.alias || !line.app_source) return;
+  const key = line.app_source + ':' + line.alias;
+  let buf = perAliasBuffers.get(key);
+  const isNew = !buf;
+  if (isNew) {
+    buf = { app: line.app_source, alias: line.alias, rdp: line.rdp_hostname || '', lines: [], lastAt: Date.now() };
+    perAliasBuffers.set(key, buf);
+  }
+  buf.lines.push(line);
+  if (buf.lines.length > MAX_LINES_PER_ALIAS) {
+    buf.lines.splice(0, buf.lines.length - MAX_LINES_PER_ALIAS);
+  }
+  buf.lastAt = Date.now();
+  if (line.rdp_hostname) buf.rdp = line.rdp_hostname;
+
+  if (isNew) {
+    renderPage();
+  } else {
+    const tile = tileEls.get(key);
+    if (tile) appendLineToTile(tile, line);
+  }
+
+  if (modalKey === key) appendLineToModal(line);
+  updateStatusPill();
+}
+
+function appendLineToTile(tile, line) {
+  const term = tile.querySelector('.tile-term');
+  if (!term) return;
+  term.appendChild(buildLineDiv(line));
+  while (term.children.length > MAX_LINES_PER_ALIAS) {
+    term.firstElementChild.remove();
+  }
+  term.scrollTop = term.scrollHeight;
+  tile.setAttribute('data-status', 'active');
+  const dot = tile.querySelector('.dot');
+  if (dot) dot.setAttribute('data-status', 'active');
+}
+
+function appendLineToModal(line) {
+  const term = el('modal-term');
+  if (!term) return;
+  term.appendChild(buildLineDiv(line));
+  while (term.children.length > MAX_LINES_PER_ALIAS) {
+    term.firstElementChild.remove();
+  }
+  term.scrollTop = term.scrollHeight;
+}
+
+function getFiltered() {
+  const now = Date.now();
+  let entries = Array.from(perAliasBuffers.values());
+  if (currentFilter !== 'all') {
+    entries = entries.filter(b => b.app === currentFilter);
+  }
+  if (currentSearch) {
+    const needle = currentSearch.toLowerCase();
+    entries = entries.filter(b => {
+      if (b.alias.toLowerCase().includes(needle)) return true;
+      const recent = b.lines.slice(-10);
+      return recent.some(l => (l.msg || '').toLowerCase().includes(needle));
+    });
+  }
+  const rank = { active: 0, idle: 1, stale: 2 };
+  entries.sort((a, b) => {
+    const as = statusDotClass(now - a.lastAt);
+    const bs = statusDotClass(now - b.lastAt);
+    if (rank[as] !== rank[bs]) return rank[as] - rank[bs];
+    return a.alias.localeCompare(b.alias);
+  });
+  return entries;
+}
+
+function renderTile(buf, now) {
+  const t = document.createElement('div');
+  const status = statusDotClass(now - buf.lastAt);
+  const key = buf.app + ':' + buf.alias;
+  t.className = 'tile';
+  t.setAttribute('data-status', status);
+  t.setAttribute('data-key', key);
+  t.innerHTML = ''
+    + '<div class="tile-header">'
+    +   '<div class="alias-group">'
+    +     '<span class="dot" data-status="' + status + '"></span>'
+    +     '<span class="alias" title="' + escapeHtml(buf.alias) + '">' + escapeHtml(buf.alias) + '</span>'
+    +     '<span class="app-badge" data-app="' + escapeHtml(buf.app) + '">' + escapeHtml(buf.app) + '</span>'
+    +     '<span class="rdp" title="' + escapeHtml(buf.rdp || '') + '">' + escapeHtml(buf.rdp || '') + '</span>'
+    +   '</div>'
+    +   '<button class="maximize" title="Maximize">⤢</button>'
+    + '</div>'
+    + '<div class="tile-term"></div>';
+  const term = t.querySelector('.tile-term');
+  for (const line of buf.lines) term.appendChild(buildLineDiv(line));
+  requestAnimationFrame(() => { term.scrollTop = term.scrollHeight; });
+  t.querySelector('.maximize').onclick = (ev) => { ev.stopPropagation(); openModal(key); };
+  return t;
+}
+
+function updateTileStatus(tile, buf, now) {
+  const status = statusDotClass(now - buf.lastAt);
+  tile.setAttribute('data-status', status);
+  const dot = tile.querySelector('.dot');
+  if (dot) dot.setAttribute('data-status', status);
+}
+
+function renderPage() {
+  const filtered = getFiltered();
+  const grid = el('grid');
+  const empty = el('empty-state');
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PER_PAGE));
+  if (currentPage >= totalPages) currentPage = totalPages - 1;
+  if (currentPage < 0) currentPage = 0;
+  const start = currentPage * PER_PAGE;
+  const pageItems = filtered.slice(start, start + PER_PAGE);
+
+  if (!pageItems.length) {
+    grid.innerHTML = '';
+    if (empty) {
+      empty.style.display = 'block';
+      if (perAliasBuffers.size === 0) empty.innerHTML = 'Belum ada log masuk.<br>Tile akan muncul saat bot pertama kirim log.';
+      else empty.innerHTML = 'Tidak ada tile sesuai filter / search.';
+      grid.appendChild(empty);
+    }
+    el('pagination').style.display = 'none';
+    tileEls.clear();
+    return;
+  }
+  if (empty && empty.parentNode) empty.style.display = 'none';
+
+  const activeKeys = new Set(pageItems.map(b => b.app + ':' + b.alias));
+  for (const [k, tile] of Array.from(tileEls.entries())) {
+    if (!activeKeys.has(k)) {
+      if (tile.parentNode) tile.remove();
+      tileEls.delete(k);
+    }
+  }
+  const now = Date.now();
+  grid.innerHTML = '';
+  for (const b of pageItems) {
+    const key = b.app + ':' + b.alias;
+    let t = tileEls.get(key);
+    if (!t) {
+      t = renderTile(b, now);
+      tileEls.set(key, t);
+    } else {
+      updateTileStatus(t, b, now);
+    }
+    grid.appendChild(t);
+  }
+
+  const pag = el('pagination');
+  if (totalPages > 1) {
+    pag.style.display = 'flex';
+    el('page-info').textContent = 'Page ' + (currentPage + 1) + ' / ' + totalPages;
+    el('prev-btn').disabled = currentPage === 0;
+    el('next-btn').disabled = currentPage >= totalPages - 1;
+  } else {
+    pag.style.display = 'none';
+  }
+}
+
+function openModal(key) {
+  const buf = perAliasBuffers.get(key);
+  if (!buf) return;
+  modalKey = key;
+  const status = statusDotClass(Date.now() - buf.lastAt);
+  el('modal-dot').setAttribute('data-status', status);
+  el('modal-alias').textContent = buf.alias;
+  el('modal-app').textContent = buf.app;
+  el('modal-app').setAttribute('data-app', buf.app);
+  el('modal-rdp').textContent = buf.rdp || '';
+  const term = el('modal-term');
+  term.innerHTML = '';
+  for (const line of buf.lines) term.appendChild(buildLineDiv(line));
+  requestAnimationFrame(() => { term.scrollTop = term.scrollHeight; });
+  el('modal').classList.add('open');
+}
+
+function closeModal() {
+  modalKey = null;
+  el('modal').classList.remove('open');
+}
+
+function onModalBackdrop(ev) {
+  if (ev.target.id === 'modal') closeModal();
+}
+
+function setFilter(f) {
+  currentFilter = f;
+  currentPage = 0;
+  document.querySelectorAll('.chip').forEach(c => c.classList.toggle('active', c.dataset.filter === f));
+  renderPage();
+}
+
+function prevPage() { if (currentPage > 0) { currentPage--; renderPage(); } }
+function nextPage() { currentPage++; renderPage(); }
+
+function updateStatusPill() {
+  const pill = el('status-pill');
+  const brand = el('brand-sub');
+  const total = perAliasBuffers.size;
+  const now = Date.now();
+  let active = 0;
+  for (const b of perAliasBuffers.values()) {
+    if (statusDotClass(now - b.lastAt) === 'active') active++;
+  }
+  if (pill) pill.textContent = total + ' tile · ' + active + ' aktif';
+  if (brand) brand.textContent = '— ' + total + ' bot · ' + active + ' aktif';
+}
+
+// Periodic status dot refresh every 15s
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, tile] of tileEls.entries()) {
+    const buf = perAliasBuffers.get(key);
+    if (buf) updateTileStatus(tile, buf, now);
+  }
+  updateStatusPill();
+}, 15000);
+
+document.getElementById('search-input').addEventListener('input', (ev) => {
+  const val = (ev.target.value || '').trim();
+  clearTimeout(searchDebounce);
+  searchDebounce = setTimeout(() => {
+    currentSearch = val;
+    currentPage = 0;
+    renderPage();
+  }, 200);
+});
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && modalKey) closeModal();
+});
+
+// Socket wire — default namespace, subscribe log:fanout
+const socket = io({ transports: ['websocket', 'polling'] });
+const connStatus = el('conn-status');
+const connLabel = el('conn-label');
+socket.on('connect', () => {
+  connStatus.classList.add('online');
+  connLabel.textContent = 'Live · connected';
+});
+socket.on('disconnect', () => {
+  connStatus.classList.remove('online');
+  connLabel.textContent = 'Reconnecting…';
+});
+socket.on('log:fanout', appendLine);
+
+renderPage();
+updateStatusPill();
+</script>
+</body>
+</html>`;
+}
