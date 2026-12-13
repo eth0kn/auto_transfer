@@ -1839,16 +1839,21 @@ function setupBotNamespace(app_source) {
         // io.emit('log:fanout', ...) untuk tampil per-cell log overlay di grid view.
         socket.on('bot:log', (payload) => {
             try {
-                if (!socket.alias) return; // must be registered first (bot:register sets socket.alias)
+                // v4.10.1 fix: fallback ke payload.alias — control-plane socket (_controlSocket
+                // di clientapp register via 'rdp:control_register', bukan 'bot:register') tidak
+                // punya socket.alias. Producer kirim alias di payload-level (main.js forwardLogToAdmin).
+                // Pre-fix guard `!socket.alias return` silent-drop semua bot:log dari control-plane.
+                const effectiveAlias = socket.alias || (payload && payload.alias);
+                if (!effectiveAlias) return;
                 if (!canAcceptLogLine(socket.id)) return; // silent drop per rate-limit
                 const { bot_id, device_id, rdp_hostname, ts, level, msg } = payload || {};
                 if (typeof msg !== 'string' || !msg) return;
                 const scrubbed = scrubLogLine(msg);
-                const key = `${app_source}:${socket.alias}`;
+                const key = `${app_source}:${effectiveAlias}`;
                 const line = {
                     ts: ts || new Date().toISOString(),
                     app_source,
-                    alias: socket.alias,
+                    alias: effectiveAlias,
                     bot_id: bot_id || socket.bot_id || null,
                     device_id: device_id || socket.device_id || null,
                     rdp_hostname: rdp_hostname || socket.rdp_hostname || null,
