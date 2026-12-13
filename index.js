@@ -48,6 +48,10 @@ const LEGACY_UNPREFIXED = process.env.LEGACY_UNPREFIXED_ROUTES === 'true';
 // Admin key for callback admin endpoints (stats/dead/replay). Required only for
 // callback admin operations — if unset, admin endpoints return 503.
 const ADMIN_API_KEY = process.env.ADMIN_API_KEY || null;
+// v4.9.3+S1 Log Relay — ring buffer + scrub + per-socket rate-limit
+const LOG_BUFFER_SIZE = parseInt(process.env.LOG_BUFFER_SIZE) || 300;
+const LOG_SCRUB_ENABLED = process.env.LOG_SCRUB_ENABLED !== 'false';
+const LOG_RATE_LIMIT_PER_SOCKET_PER_SEC = parseInt(process.env.LOG_RATE_LIMIT_PER_SOCKET_PER_SEC) || 50;
 // Observability bundle toggle. Set `OBS_VERBOSE=1` di env (ecosystem.config.js)
 // untuk enable verbose logging race investigation. Default OFF di prod.
 const OBS_VERBOSE = process.env.OBS_VERBOSE === '1' || process.env.OBS_VERBOSE === 'true';
@@ -99,6 +103,68 @@ const taskOwner = new Map();        // key: task_id → { app, alias }
 // botSockets. Receives tg:account_create/edit/delete events from
 // telegram-bot-ipc.js round-trip calls.
 const rdpControlSockets = new Map();
+
+// v4.9.3+S1: Log relay in-memory state + helpers (bot:log event from clientapp).
+// logBuffers: ring buffer per mirror (key: `${app_source}:${alias}` → Array<line>)
+// logRateBuckets: per-socket token bucket (key: socket.id → { tokens, refillAt, dropped })
+// Buffers in-memory only — mirror-proxy fan-out consumer via socket.io-client subscribe.
+const logBuffers = new Map();
+const logRateBuckets = new Map();
+
+// PII scrub — aggressive regex + keyword drop (roadmap D-05 aggressive mode).
+// Defense-in-depth: clientapp side scrub first, server side here as 2nd layer.
+function scrubLogLine(msg) {
+  if (!LOG_SCRUB_ENABLED || typeof msg !== 'string') return msg;
+  if (/\b(PIN|password|OTP|kode(?:\s+verifikasi|\s+OTP)?)\b/i.test(msg)) {
+    return '[scrubbed-sensitive]';
+  }
+  let out = msg;
+  // Card number 13-19 digit (allow optional space/dash grouping)
+  out = out.replace(/\b(\d[\s-]?){13,19}\b/g, (m) => {
+    const digits = m.replace(/[\s-]/g, '');
+    return (digits.length >= 13 && digits.length <= 19) ? '[CARD]' : m;
+  });
+  // CVV 3-4 digit in close context after word CVV/CVC
+  out = out.replace(/\b(cvv|cvc)\s*[:=]?\s*\d{3,4}\b/gi, '$1 [CVV]');
+  // Indonesian phone +62 (with optional separators)
+  out = out.replace(/\+?62[\s-]?\d[\d\s-]{8,13}/g, '[PHONE]');
+  // OTP 4-6 digit explicit keyword (defense double-guard)
+  out = out.replace(/\b(otp|kode)\s*[:=]?\s*\d{4,6}\b/gi, '$1 [OTP]');
+  return out;
+}
+
+// Append log line to ring buffer; truncate from head jika exceed LOG_BUFFER_SIZE.
+function appendToLogBuffer(key, line) {
+  let buf = logBuffers.get(key);
+  if (!buf) { buf = []; logBuffers.set(key, buf); }
+  buf.push(line);
+  if (buf.length > LOG_BUFFER_SIZE) buf.splice(0, buf.length - LOG_BUFFER_SIZE);
+}
+
+// Per-socket token bucket rate-limit. Return true untuk accept, false = drop silent.
+// Aggregated drop count logged tiap 1-second window (observability per D-04).
+function canAcceptLogLine(socketId) {
+  const now = Date.now();
+  let bucket = logRateBuckets.get(socketId);
+  if (!bucket) {
+    bucket = { tokens: LOG_RATE_LIMIT_PER_SOCKET_PER_SEC, refillAt: now + 1000, dropped: 0 };
+    logRateBuckets.set(socketId, bucket);
+  }
+  if (now >= bucket.refillAt) {
+    bucket.tokens = LOG_RATE_LIMIT_PER_SOCKET_PER_SEC;
+    bucket.refillAt = now + 1000;
+    if (bucket.dropped > 0) {
+      console.warn(`[LOG-RATE] socket=${socketId} dropped=${bucket.dropped} in last 1s window`);
+      bucket.dropped = 0;
+    }
+  }
+  if (bucket.tokens > 0) {
+    bucket.tokens--;
+    return true;
+  }
+  bucket.dropped++;
+  return false;
+}
 
 // Auto-approve global toggle.
 // Loaded from app_config DB on boot (see loadAutoApprovalState).
@@ -1765,6 +1831,37 @@ function setupBotNamespace(app_source) {
             }
         });
 
+        // v4.9.3+S1 Log Relay — terima bot:log dari clientapp, scrub, buffer, fan-out.
+        // Additive event (zero touch existing contracts per §10 R7 D-07 additive-only).
+        // Rate-limit per-socket via canAcceptLogLine(); scrub via scrubLogLine() 2nd
+        // layer defense (clientapp also scrubs); ring buffer per mirror via
+        // appendToLogBuffer(). Mirror-proxy subscribe sebagai socket.io-client ke
+        // io.emit('log:fanout', ...) untuk tampil per-cell log overlay di grid view.
+        socket.on('bot:log', (payload) => {
+            try {
+                if (!socket.alias) return; // must be registered first (bot:register sets socket.alias)
+                if (!canAcceptLogLine(socket.id)) return; // silent drop per rate-limit
+                const { bot_id, device_id, rdp_hostname, ts, level, msg } = payload || {};
+                if (typeof msg !== 'string' || !msg) return;
+                const scrubbed = scrubLogLine(msg);
+                const key = `${app_source}:${socket.alias}`;
+                const line = {
+                    ts: ts || new Date().toISOString(),
+                    app_source,
+                    alias: socket.alias,
+                    bot_id: bot_id || socket.bot_id || null,
+                    device_id: device_id || socket.device_id || null,
+                    rdp_hostname: rdp_hostname || socket.rdp_hostname || null,
+                    level: level || 'info',
+                    msg: scrubbed,
+                };
+                appendToLogBuffer(key, line);
+                io.emit('log:fanout', line);
+            } catch (e) {
+                console.error(`[${app_source}] [bot:log] error:`, e.message);
+            }
+        });
+
         socket.on('bot:unregister', ({ bot_id }) => {
             if (!bot_id || !socket.alias) return;
             const key = `${app_source}:${socket.alias}`;
@@ -1885,6 +1982,8 @@ function setupBotNamespace(app_source) {
         });
 
         socket.on('disconnect', async (reason) => {
+            // v4.9.3+S1 Log Relay — cleanup rate-limit bucket (prevent memory leak)
+            logRateBuckets.delete(socket.id);
             // Control-plane socket cleanup. Runs first — control sockets don't
             // have bot_id so the bot cleanup path below short-circuits for them.
             if (socket.is_control_plane && socket.control_rdp_hostname) {
