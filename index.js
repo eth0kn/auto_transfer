@@ -2997,7 +2997,7 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
 
   .queue-list { display: flex; flex-direction: column; }
   .queue-row {
-    display: grid; grid-template-columns: 6px 100px 1fr auto auto 110px 32px;
+    display: grid; grid-template-columns: 6px 100px 1fr auto auto 110px auto 32px;
     gap: 14px; align-items: center; padding: 12px 18px;
     border-top: 1px solid var(--border); font-size: 13px;
     transition: background 0.12s;
@@ -3023,6 +3023,19 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
   .queue-detail .primary { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .queue-detail .secondary { font-size: 11px; color: var(--fg-subtle); font-family: 'JetBrains Mono', monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .queue-amount { font-weight: 700; font-variant-numeric: tabular-nums; }
+  /* v4.8.4 R-02: Queue aging timer — pola typography .mono + palette existing */
+  .queue-age {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-muted);
+    min-width: 42px;
+    text-align: right;
+    letter-spacing: 0.02em;
+  }
+  .queue-row[data-status="PROCESSING"] .queue-age { display: none; }
+  .queue-row[data-status="SUCCESS"] .queue-age,
+  .queue-row[data-status="FAILED"] .queue-age { display: none; }
   .empty { padding: 40px 20px; text-align: center; color: var(--fg-subtle); font-size: 13px; }
   .empty .emoji { font-size: 28px; opacity: 0.5; display: block; margin-bottom: 10px; }
 
@@ -3242,8 +3255,9 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     .stats-grid { grid-template-columns: repeat(2, 1fr); }
     /* v4.8.1: 5 tracks (status-bar + detail + amount + chip + delete) matching 5 visible children
        setelah queue-id + bank-badge hidden. Pre-v4.8.1 bug: 4 tracks → chip collide dengan
-       32px delete track → "PROCESSING" text terpotong (§15 R3 incident). */
-    .queue-row { grid-template-columns: 6px 1fr auto auto 32px; gap: 8px; }
+       32px delete track → "PROCESSING" text terpotong (§15 R3 incident).
+       v4.8.4 R-02: +1 track aging (6 total). Aging hide di ≤500px via display:none (precedent .status-message). */
+    .queue-row { grid-template-columns: 6px 1fr auto auto auto 32px; gap: 8px; }
     .queue-row .queue-id, .queue-row .bank-badge { display: none; }
   }
   @media (max-width: 500px) {
@@ -3264,8 +3278,9 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     }
     /* Toggles jadi compact di mobile — tetap tampil tapi narrower */
     .aa-toggle, .ts-toggle { font-size: 11px; padding: 7px 10px; }
-    /* Queue row ketat di mobile — hide status message panjang, keep chip only */
+    /* Queue row ketat di mobile — hide status message panjang + aging, keep chip only */
     .queue-row .status-message { display: none; }
+    .queue-row .queue-age { display: none; }
     .status-cell { min-width: 0; }
     /* Pagination info stacks di bawah buttons kalau sempit */
     .pagination-bar { font-size: 11px; }
@@ -3973,9 +3988,53 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     }
   }
 
+  // v4.8.4 R-02: Queue aging timer — pola startCountdown (konsisten codebase pattern)
+  const queueTimers = new Map(); // task_id → { intervalId }
+  const QUEUE_AGE_WARN_MS = 30000;
+  const QUEUE_AGE_DANGER_MS = 120000;
+  function startQueueAging(task_id, createdIso) {
+    if (queueTimers.has(task_id)) {
+      clearInterval(queueTimers.get(task_id).intervalId);
+    }
+    const startMs = createdIso ? new Date(createdIso).getTime() : Date.now();
+    function tick() {
+      const ageEl = document.getElementById('age-' + task_id);
+      if (!ageEl) { clearInterval(intervalId); queueTimers.delete(task_id); return; }
+      const row = ageEl.closest('.queue-row');
+      if (!row || row.getAttribute('data-status') !== 'PENDING') {
+        ageEl.textContent = '';
+        clearInterval(intervalId);
+        queueTimers.delete(task_id);
+        return;
+      }
+      const elapsed = Date.now() - startMs;
+      const sec = Math.floor(elapsed / 1000);
+      let text;
+      if (sec < 3600) {
+        const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+        const ss = String(sec % 60).padStart(2, '0');
+        text = \`\${mm}:\${ss}\`;
+      } else {
+        const hh = Math.floor(sec / 3600);
+        const mm = Math.floor((sec % 3600) / 60);
+        text = \`\${hh}h \${mm}m\`;
+      }
+      ageEl.textContent = text;
+      if (elapsed >= QUEUE_AGE_DANGER_MS) ageEl.style.color = 'var(--danger)';
+      else if (elapsed >= QUEUE_AGE_WARN_MS) ageEl.style.color = 'var(--warning)';
+      else ageEl.style.color = 'var(--fg-muted)';
+    }
+    tick();
+    const intervalId = setInterval(tick, 1000);
+    queueTimers.set(task_id, { intervalId });
+  }
+
   // ------- Load queue -------
   async function loadQueue() {
     try {
+      // v4.8.4 R-02: cleanup aging timers sebelum DOM replace (prevent orphan interval leak)
+      for (const { intervalId } of queueTimers.values()) clearInterval(intervalId);
+      queueTimers.clear();
       const q = currentTab === 'all' ? '' : \`?app=\${currentTab}\`;
       const res = await fetch('/api/queue' + q);
       const rows = await res.json();
@@ -3994,11 +4053,14 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
             \${bankPill(r.app_source)}
             <span class="queue-amount">\${formatRupiah(r.amount)}</span>
             <span class="status-chip \${r.status}">\${r.status}</span>
+            <span class="queue-age" id="age-\${r.id}" data-created="\${r.created_at}"></span>
             <button class="queue-delete" onclick="cancelTask('\${r.id}')" title="Batalkan queue (hanya PENDING)">
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>
             </button>
           </div>
         \`).join('');
+        // v4.8.4 R-02: start aging timer per PENDING row (konsisten startCountdown pattern)
+        rows.forEach(r => { if (r.status === 'PENDING') startQueueAging(r.id, r.created_at); });
       }
       el('queue-count').textContent = \`\${rows.length} aktif\`;
     } catch (e) { console.error('loadQueue', e); }
