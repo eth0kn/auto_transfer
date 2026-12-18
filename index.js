@@ -20,6 +20,8 @@ const { execFile, spawn } = require('child_process');
 
 // Transfer Status Callback feature (callback-worker + validateCallbackUrl).
 const callbackWorker = require('./callback-worker');
+// Auto-prune transfer_request > 7 days (Issue 3b follow-up 2026-12-19)
+const pruneWorker = require('./prune-worker');
 const { validateCallbackUrl, validateSecret } = require('./callback-security');
 const bcrypt = require('bcrypt'); // multi-user dashboard auth via DB + bcrypt
 const BCRYPT_COST = 10;
@@ -2470,6 +2472,8 @@ server.listen(PORT, () => {
     loadAutoApprovalState();
     // Start callback delivery worker.
     callbackWorker.start(pool);
+    // Start transfer_request retention cron (Issue 3b follow-up, prune > 7 days)
+    pruneWorker.start(pool);
 });
 
 // ==========================================================
