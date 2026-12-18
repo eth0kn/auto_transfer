@@ -528,7 +528,8 @@ function createBotRouter(app_source) {
     // C. Bot final report — /{app}/update-task
     r.post('/update-task', async (req, res) => {
         try {
-            const { task_id, status, message, balance_after, balance_source } = req.body;
+            // Issue 3b: Extract bukti_url (engine-banking signed public URL)
+            const { task_id, status, message, balance_after, balance_source, bukti_url } = req.body;
             if (!['SUCCESS', 'FAILED'].includes(status)) {
                 return res.status(400).json({ msg: 'Invalid Status' });
             }
@@ -577,6 +578,9 @@ function createBotRouter(app_source) {
             // callback_status transition NONE→PENDING kalau callback_url present
             // (transactional outbox pattern: status finalize + callback enqueue in
             // ONE statement, zero race window).
+            // Issue 3b: bukti_url persist untuk /history kolom thumbnail
+            const normalizedBuktiUrl = bukti_url && typeof bukti_url === 'string' && bukti_url.length <= 500
+                ? bukti_url : null;
             const [updResult] = await pool.execute(
                 `UPDATE transfer_request SET
                    status = ?,
@@ -584,6 +588,7 @@ function createBotRouter(app_source) {
                    ref_number = ?,
                    balance_after = ?,
                    balance_source = ?,
+                   bukti_url = ?,
                    callback_status = CASE
                      WHEN callback_url IS NOT NULL AND callback_status = 'NONE' THEN 'PENDING'
                      ELSE callback_status
@@ -596,6 +601,7 @@ function createBotRouter(app_source) {
                  WHERE id = ? AND app_source = ? AND status IN ('PENDING', 'PROCESSING')`,
                 [status, finalMessage, refNumber,
                  normalizedBalanceAfter, normalizedBalanceSource,
+                 normalizedBuktiUrl,
                  task_id, app_source]
             );
             if (updResult.affectedRows === 0) {
@@ -842,7 +848,7 @@ function createBotRouter(app_source) {
         try {
             const [rows] = await pool.execute(`
                 SELECT tr.id AS task_id, tr.app_source, tr.status AS req_status,
-                       tr.amount, tr.dest, tr.bank_type, tr.ref_number, tr.message,
+                       tr.amount, tr.dest, tr.bank_type, tr.ref_number, tr.bukti_url, tr.message,
                        tr.bot_alias, tr.created_at, tr.updated_at,
                        tv.status AS validation_status, tv.decision_source
                 FROM transfer_request tr
@@ -871,6 +877,7 @@ function createBotRouter(app_source) {
                 dest: row.dest,
                 bank_type: row.bank_type,
                 ref_number: row.ref_number,
+                bukti_url: row.bukti_url,
                 message: row.message,
                 validation_status: row.validation_status,
                 decision_source: row.decision_source,
@@ -1011,7 +1018,7 @@ app.get('/api/history', requireAuth, async (req, res) => {
 
     try {
         const [rows] = await pool.execute(
-            `SELECT r.id, r.app_source, r.bot_alias, r.bank_type, r.dest, r.amount, r.status, r.ref_number, r.message, r.updated_at,
+            `SELECT r.id, r.app_source, r.bot_alias, r.bank_type, r.dest, r.amount, r.status, r.ref_number, r.bukti_url, r.message, r.updated_at,
                     r.callback_url, r.callback_status, r.callback_attempts, r.callback_last_error,
                     r.callback_delivered_at, r.callback_last_attempt_at,
                     v.target_name_extracted, v.bank_name
@@ -3651,7 +3658,7 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
       <div class="filter-bar">
         <div class="search-box">
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
-          <input type="text" id="search-input" placeholder="Cari ref number, rekening, nama penerima, TX ID…" oninput="onFilterChange()">
+          <input type="text" id="search-input" placeholder="Cari TX ID, rekening, nama penerima, ref number…" oninput="onFilterChange()">
         </div>
         <select class="filter-select" id="filter-status" onchange="onFilterChange()">
           <option value="all">Semua status</option>
@@ -3692,7 +3699,7 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
               <th>Bank Tujuan</th>
               <th>Nominal</th>
               <th>Status</th>
-              <th>Ref Number</th>
+              <th>Bukti</th>
               <th>Callback</th>
               <th>Aksi</th>
             </tr>
@@ -4015,6 +4022,13 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     parts.push(\`<dt>Amount</dt><dd>\${formatRupiah(t.amount)}</dd>\`);
     parts.push(\`<dt>Status</dt><dd><span class="status-chip \${t.transfer_status}">\${t.transfer_status}</span></dd>\`);
     parts.push(\`<dt>Ref number</dt><dd class="mono">\${escapeHtml(t.ref_number || '—')}</dd>\`);
+    // Issue 3b: Bukti transfer preview di drawer detail
+    if (t.bukti_url) {
+      const safeBukti = escapeHtml(t.bukti_url);
+      parts.push(\`<dt>Bukti</dt><dd><a href="\${safeBukti}" target="_blank" rel="noopener noreferrer" style="display:inline-block;line-height:0;" title="Lihat bukti full (new tab)">
+        <img src="\${safeBukti}" alt="Bukti transfer" loading="lazy" style="max-width:180px;max-height:280px;border:1px solid var(--border);border-radius:6px;background:var(--bg-subtle);" onerror="this.outerHTML='<span style=color:var(--danger);font-size:11px;>⚠ bukti unavailable</span>'">
+      </a></dd>\`);
+    }
     parts.push(\`<dt>Created</dt><dd>\${formatDateTime(t.created_at)}</dd>\`);
     parts.push(\`<dt>Completed</dt><dd>\${formatDateTime(t.updated_at)}</dd>\`);
     parts.push('</dl></div>');
@@ -4426,6 +4440,18 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     }
   }
 
+  // ------- Issue 3b: Bukti thumbnail cell renderer -------
+  // Replace ref_number column dengan bukti screenshot preview (clickable to full).
+  // bukti_url = engine-banking signed public URL /public/bukti/:taskId?token=...
+  // Fallback kalau null (task failed / pre-dispatch / clientapp lama belum send).
+  function buktiCell(r) {
+    if (!r.bukti_url) return '<span style="color:var(--fg-subtle);">—</span>';
+    const safeUrl = escapeHtml(r.bukti_url);
+    return \`<a href="\${safeUrl}" target="_blank" rel="noopener noreferrer" title="Klik untuk lihat bukti full (new tab)" style="display:inline-block;line-height:0;">
+      <img src="\${safeUrl}" alt="Bukti" loading="lazy" style="width:40px;height:60px;object-fit:cover;border:1px solid var(--border);border-radius:4px;background:var(--bg-subtle);" onerror="this.outerHTML='<span style=color:var(--danger);font-size:11px;>⚠ bukti unavailable</span>'">
+    </a>\`;
+  }
+
   // ------- Callback chip renderer (v4.6.0) -------
   function callbackCell(r) {
     const st = r.callback_status || 'NONE';
@@ -4537,7 +4563,7 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
                 \${displayMessage(r.status, r.message)}
               </div>
             </td>
-            <td class="col-ref">\${r.ref_number || '—'}</td>
+            <td class="col-bukti">\${buktiCell(r)}</td>
             <td>\${callbackCell(r)}</td>
             <td>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
