@@ -1418,6 +1418,44 @@ function registerAuthId(authId, source, callback) {
     });
 }
 
+// v2.1.0 F1 — Headscale nodes list endpoint (admin-key auth, 30s in-memory cache).
+// Dipanggil oleh engine-banking proxy /api/tailscale/devices untuk Device Picker
+// di PairWizard. Zero cookie session (shared secret pattern per auto_transfer:414).
+const _tsNodesCache = { data: null, at: 0 }
+const TS_NODES_CACHE_MS = 30_000
+app.get('/api/tailscale/nodes', requireAdminKey, (req, res) => {
+    const now = Date.now()
+    if (_tsNodesCache.data && (now - _tsNodesCache.at) < TS_NODES_CACHE_MS) {
+        return res.json({ cached: true, age_ms: now - _tsNodesCache.at, nodes: _tsNodesCache.data })
+    }
+    execFile('sudo', [
+        '-n', 'docker', 'exec', 'headscale',
+        'headscale', 'nodes', 'list', '-o', 'json',
+        '--user', HEADSCALE_USER
+    ], { timeout: 15000 }, (err, stdout, stderr) => {
+        if (err) {
+            console.error(`❌ [tailscale:nodes] CLI failed:`, (stderr || err.message).slice(0, 200))
+            return res.status(500).json({ error: 'headscale CLI failed', detail: (stderr || err.message).slice(0, 200) })
+        }
+        let raw
+        try { raw = JSON.parse(stdout) }
+        catch (parseErr) { return res.status(500).json({ error: 'parse_error', detail: parseErr.message }) }
+        // Normalize ke contract minimal untuk picker: id, hostname, given_name, ipv4, online, last_seen, user
+        const nodes = (raw || []).map((n) => ({
+            id: n.id,
+            hostname: n.name,
+            given_name: n.given_name,
+            ipv4: (n.ip_addresses || []).find((ip) => !ip.includes(':')) || (n.ip_addresses || [])[0] || null,
+            online: n.online === true,
+            last_seen: n.last_seen,
+            user: n.user?.name || null
+        }))
+        _tsNodesCache.data = nodes
+        _tsNodesCache.at = now
+        res.json({ cached: false, nodes })
+    })
+})
+
 app.get('/tailscale/register', requireAuth, (req, res) => res.send(getTailscaleRegisterUI()));
 
 app.post('/tailscale/register', requireAuth, (req, res) => {
@@ -3921,6 +3959,21 @@ const HTML_DASHBOARD = `<!DOCTYPE html>
     document.body.style.overflow = 'hidden';
     fetchDrawerDetail(taskId);
   }
+
+  // v2.1.0 F5 (Issue 3): hash deep-link #task=TRX-xxx → auto-open drawer.
+  // Dipakai oleh engine-banking Accounts.jsx toast bukti link.
+  function parseTaskHash() {
+    const m = (location.hash || '').match(/task=([^&]+)/);
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+  function handleTaskHash() {
+    const taskId = parseTaskHash();
+    if (taskId && taskId !== currentDrawerTaskId) openCallbackDetail(taskId);
+  }
+  // Initial parse on load — kalau tab dibuka langsung dengan hash
+  if (parseTaskHash()) setTimeout(handleTaskHash, 100);  // defer biar DOM drawer siap
+  // Live hashchange — kalau user ganti tab back/forward atau paste link baru
+  window.addEventListener('hashchange', handleTaskHash);
 
   function closeDrawer() {
     el('drawer-backdrop').classList.remove('open');
